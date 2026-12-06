@@ -42,3 +42,7 @@ next-env.d.ts
 
 # local approval records
 /data
+
+# photo inbox: originals stay local (only the folder is tracked)
+/content/inbox/*
+!/content/inbox/.gitkeep

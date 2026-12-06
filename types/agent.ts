@@ -9,63 +9,6 @@ export const CAPTION_STYLES = [
 
 export type CaptionStyle = (typeof CAPTION_STYLES)[number];
 
-export const CAPTION_DIRECTIONS = [
-  "Describe the moment",
-  "Express a feeling",
-  "Subtle / aesthetic",
-  "Tell a story",
-  "Unexpected thought",
-] as const;
-
-export type CaptionDirection = (typeof CAPTION_DIRECTIONS)[number];
-
-export interface VisualAnalysis {
-  subject: string;
-  environment: string;
-  lighting: string;
-  colors: string[];
-  composition: string;
-  visual_mood: string[];
-  visible_details: string[];
-  possible_emotional_directions: string[];
-  secondary_subjects?: string[];
-}
-
-export interface ContentStrategy {
-  chosen_direction: string;
-  reason: string;
-  tone: string[];
-  caption_strategy: string;
-  things_to_avoid: string[];
-}
-
-export interface CaptionDraft {
-  primary_caption: string;
-  alternatives: [string, string, string];
-  hashtags: string[];
-}
-
-export interface StrategyAndCaptions {
-  strategy: ContentStrategy;
-  captions: CaptionDraft;
-}
-
-export interface GenerateResult {
-  visual_summary: string;
-  mood: string[];
-  primary_caption: string;
-  alternatives: [string, string, string];
-  hashtags: string[];
-  strategy_note?: string;
-}
-
-export interface AgentInput {
-  imageDataUrl: string;
-  context: string;
-  style: CaptionStyle;
-  direction: CaptionDirection;
-}
-
 export const MOODS = [
   "inspirational",
   "funny",
@@ -75,10 +18,6 @@ export const MOODS = [
 ] as const;
 
 export type Mood = (typeof MOODS)[number];
-
-export const POST_FORMATS = ["single", "carousel", "auto"] as const;
-
-export type PostFormatRequest = (typeof POST_FORMATS)[number];
 
 export type ResolvedFormat = "single" | "carousel";
 
@@ -94,6 +33,10 @@ export interface InstagramPage {
   alwaysHashtags: string[];
   neverHashtags: string[];
   avoid: string[];
+  /** IANA zone used for posting times, e.g. "Asia/Karachi". */
+  timezone: string;
+  /** Local times to offer for posting; general defaults until the page has its own data. */
+  postingWindows: { weekday: string[]; weekend: string[] };
 }
 
 export interface Topic {
@@ -106,6 +49,16 @@ export interface Topic {
   avoid: string[];
 }
 
+/**
+ * available: can be picked for a new draft.
+ * locked: in use by a draft, approved, publishing, or failed post.
+ * posted: published (by this app, or found on Instagram by sync).
+ * rejected: kept on disk but never picked.
+ */
+export const IMAGE_STATUSES = ["available", "locked", "posted", "rejected"] as const;
+
+export type ImageStatus = (typeof IMAGE_STATUSES)[number];
+
 export interface ImageRecord {
   id: string;
   file: string;
@@ -113,13 +66,23 @@ export interface ImageRecord {
   themes: string[];
   moods: Mood[];
   subjects: string[];
+  status: ImageStatus;
+  lockedBy?: string;
 }
 
-export interface ImageInspection {
-  imageId: string;
-  matchesDescription: boolean;
-  visibleDetails: string[];
-  notes: string;
+export interface LibraryStats {
+  images: Record<ImageStatus, number>;
+  inboxPending: number;
+}
+
+export type IngestOutcome =
+  | { file: string; status: "ingested"; imageId: string; notes: string[] }
+  | { file: string; status: "duplicate"; duplicateOf: string; reason: string }
+  | { file: string; status: "failed"; reason: string };
+
+export interface IngestReport {
+  outcomes: IngestOutcome[];
+  backfilled: number;
 }
 
 export interface SlideDraft {
@@ -214,11 +177,6 @@ export interface CallEvent {
   durationMs?: number;
   usage?: TokenUsage | null;
 }
-
-export type DraftStreamEvent =
-  | CallEvent
-  | { type: "draft"; draft: PostDraft }
-  | { type: "error"; message: string };
 
 export class AgentError extends Error {
   readonly status: number;

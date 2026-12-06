@@ -8,7 +8,28 @@ export interface ModelCompletion {
   model: string;
   durationMs: number;
   usage: TokenUsage | null;
+  /** Present only for chatWithTools when the model asked to call tools. */
+  toolCalls?: ToolCall[];
 }
+
+/** OpenAI-compatible tool calling (NVIDIA NIM and OpenAI both accept this shape). */
+export interface ToolSpec {
+  name: string;
+  description: string;
+  parameters: Record<string, unknown>;
+}
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  /** Raw JSON string from the model; parse and validate before use. */
+  arguments: string;
+}
+
+export type ChatMessage =
+  | { role: "system" | "user"; content: string }
+  | { role: "assistant"; content: string; tool_calls?: Array<{ id: string; type: "function"; function: { name: string; arguments: string } }> }
+  | { role: "tool"; tool_call_id: string; content: string };
 
 interface ModelCallScope {
   purpose: string;
@@ -32,6 +53,12 @@ export interface AIProvider {
     jsonSchemaHint?: string;
   }): Promise<ModelCompletion>;
   generateText(input: { prompt: string; json?: boolean }): Promise<ModelCompletion>;
+  /** One turn of a tool-using conversation. The caller runs the tools and loops. */
+  chatWithTools(input: {
+    messages: ChatMessage[];
+    tools: ToolSpec[];
+    model?: string;
+  }): Promise<ModelCompletion>;
 }
 
 type ProviderKind = "nvidia" | "openai";
@@ -199,8 +226,11 @@ function emitCall(event: Omit<CallEvent, "type" | "purpose" | "inputSummary"> & 
 
 async function chatCompletion(
   body: Record<string, unknown>,
+  options: { allowToolCalls?: boolean } = {},
 ): Promise<ModelCompletion> {
-  const { apiKey, model, baseUrl, kind } = getConfig();
+  const { apiKey, model: defaultModel, baseUrl, kind } = getConfig();
+  // A per-job override (VISION_MODEL / TEXT_MODEL) arrives as body.model.
+  const model = typeof body.model === "string" && body.model ? body.model : defaultModel;
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
   const started = performance.now();
@@ -229,7 +259,7 @@ async function chatCompletion(
         "Content-Type": "application/json",
         Authorization: `Bearer ${apiKey}`,
       },
-      body: JSON.stringify({ model, ...body }),
+      body: JSON.stringify({ ...body, model }),
       signal: controller.signal,
     });
 
@@ -241,12 +271,32 @@ async function chatCompletion(
     }
 
     const data = (await response.json()) as {
-      choices?: Array<{ message?: { content?: string | null } }>;
+      choices?: Array<{
+        message?: {
+          content?: string | null;
+          tool_calls?: Array<{ id?: string; function?: { name?: string; arguments?: string } }>;
+        };
+      }>;
       usage?: unknown;
     };
 
-    const content = data.choices?.[0]?.message?.content?.trim();
-    if (!content) {
+    const message = data.choices?.[0]?.message;
+    const content = message?.content?.trim() ?? "";
+    const toolCalls: ToolCall[] = options.allowToolCalls
+      ? (message?.tool_calls ?? []).flatMap((call, index) =>
+          call.function?.name
+            ? [
+                {
+                  id: call.id || `tool-${callSeq}-${index}`,
+                  name: call.function.name,
+                  arguments: call.function.arguments || "{}",
+                },
+              ]
+            : [],
+        )
+      : [];
+    // In a tool conversation an empty turn is the caller's to handle (it nudges or retries).
+    if (!content && toolCalls.length === 0 && !options.allowToolCalls) {
       const error = new AIProviderError(
         "The AI service returned an empty response. Please try again.",
         "empty",
@@ -261,12 +311,17 @@ async function chatCompletion(
       durationMs: Math.round(performance.now() - started),
       usage: readUsage(data.usage),
     };
+    if (toolCalls.length > 0) completion.toolCalls = toolCalls;
     settled = true;
     emitCall({
       id,
       status: "completed",
       model,
-      outputSummary: clipSummary(content),
+      outputSummary: clipSummary(
+        toolCalls.length > 0
+          ? `Calls ${toolCalls.map((call) => call.name).join(", ")}${content ? `. ${content}` : ""}`
+          : content,
+      ),
       durationMs: completion.durationMs,
       usage: completion.usage,
     });
@@ -292,6 +347,15 @@ async function chatCompletion(
   } finally {
     clearTimeout(timeout);
   }
+}
+
+/**
+ * Optional per-job model: VISION_MODEL for image calls, TEXT_MODEL for text calls.
+ * Unset means the provider default (NVIDIA_MODEL / OPENAI_MODEL).
+ */
+function jobModel(name: "VISION_MODEL" | "TEXT_MODEL"): { model?: string } {
+  const model = firstEnv(name);
+  return model ? { model } : {};
 }
 
 function jsonRepairPrompt(raw: string, schemaHint?: string): string {
@@ -321,6 +385,7 @@ async function repairJsonObject(
   const parent = modelCallScope.getStore();
   const run = () =>
     chatCompletion({
+      ...jobModel("TEXT_MODEL"),
       temperature: 0,
       [maxTokensField]: 2048,
       messages: [
@@ -362,6 +427,7 @@ export class OpenAIProvider implements AIProvider {
     }
 
     const raw = await chatCompletion({
+      ...jobModel("VISION_MODEL"),
       ...(supportsJsonResponseFormat
         ? { response_format: { type: "json_object" } }
         : {}),
@@ -392,6 +458,7 @@ export class OpenAIProvider implements AIProvider {
     const wantJson = Boolean(input.json);
 
     const raw = await chatCompletion({
+      ...jobModel("TEXT_MODEL"),
       ...(wantJson && supportsJsonResponseFormat
         ? { response_format: { type: "json_object" } }
         : {}),
@@ -412,6 +479,25 @@ export class OpenAIProvider implements AIProvider {
       return { ...raw, content: extractJsonObjectText(raw.content) ?? raw.content };
     }
     return repairJsonObject(raw.content, input.prompt);
+  }
+
+  async chatWithTools(input: {
+    messages: ChatMessage[];
+    tools: ToolSpec[];
+    model?: string;
+  }): Promise<ModelCompletion> {
+    const { maxTokensField } = getConfig();
+    return chatCompletion(
+      {
+        ...(input.model ? { model: input.model } : jobModel("TEXT_MODEL")),
+        temperature: 0.4,
+        [maxTokensField]: 2048,
+        messages: input.messages,
+        tools: input.tools.map((tool) => ({ type: "function", function: tool })),
+        tool_choice: "auto",
+      },
+      { allowToolCalls: true },
+    );
   }
 }
 

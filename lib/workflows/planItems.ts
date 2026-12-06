@@ -1,0 +1,108 @@
+import { getAIProvider, type AIProvider } from "@/lib/ai/provider";
+import { findImage } from "@/lib/library/images";
+import { loadInstagramPage, loadTopics } from "@/lib/library/content";
+import { normalizeHashtags } from "@/lib/posts/edits";
+import { checkCopy, writeItemCopy, type CaptionRequest } from "@/lib/planner/captions";
+import { isValidDay, isValidLocalTime, localToUtc } from "@/lib/planner/schedule";
+import { applyItemAction, getItem, getPlan, updateItem, type ItemAction } from "@/lib/planner/store";
+import { AgentError, type CallEvent } from "@/types/agent";
+import type { ItemCopy, PlanItem } from "@/types/plan";
+
+const ACTIONS: ItemAction[] = ["approve", "reject", "reopen", "posted"];
+
+function captionRequest(item: PlanItem, note?: string): CaptionRequest {
+  const page = loadInstagramPage();
+  const plan = getPlan(item.planId);
+  const topic = loadTopics().find((entry) => entry.id === item.topicId);
+  if (!plan || !topic) {
+    throw new AgentError("The topic for this item is no longer in the library.", 409);
+  }
+  const photos = item.imageIds.map((id) => {
+    const photo = findImage(id);
+    if (!photo) throw new AgentError(`The photo ${id} is no longer in the library.`, 409);
+    return photo;
+  });
+  const otherCaptions = plan.items
+    .filter((other) => other.id !== item.id && other.status !== "rejected")
+    .map((other) => other.copy.caption)
+    .filter(Boolean);
+  return { page, format: item.format, topic, mood: item.mood, style: plan.settings.style, photos, note, otherCaptions };
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/**
+ * One PATCH body: either {action} or edits to the copy and time.
+ * Edits re-run the copy checks so the warnings stay current.
+ */
+export function patchItem(id: string, raw: unknown): PlanItem {
+  if (!isRecord(raw)) throw new AgentError("The change was not valid.", 400);
+
+  if (raw.action !== undefined) {
+    if (typeof raw.action !== "string" || !ACTIONS.includes(raw.action as ItemAction)) {
+      throw new AgentError("Unknown action.", 400);
+    }
+    return applyItemAction(id, raw.action as ItemAction);
+  }
+
+  const item = getItem(id);
+  const patch: Parameters<typeof updateItem>[1] = {};
+
+  if (raw.day !== undefined || raw.time !== undefined) {
+    const plan = getPlan(item.planId);
+    const day = String(raw.day ?? "");
+    const time = String(raw.time ?? "");
+    if (!plan || !isValidDay(day) || !isValidLocalTime(time)) {
+      throw new AgentError("Choose a valid date and time.", 400);
+    }
+    const at = localToUtc(day, time, plan.timezone);
+    if (at.getTime() < Date.now()) throw new AgentError("That time is in the past.", 400);
+    patch.scheduledAt = at.toISOString();
+  }
+
+  if (raw.copy !== undefined) {
+    if (!isRecord(raw.copy)) throw new AgentError("The copy was not valid.", 400);
+    const edit = raw.copy;
+    const caption = typeof edit.caption === "string" ? edit.caption.trim() : item.copy.caption;
+    if (caption.length > 2200) throw new AgentError("Instagram captions are at most 2,200 characters.", 400);
+    const slides = Array.isArray(edit.slides)
+      ? item.copy.slides.map((slide) => {
+          const match = (edit.slides as unknown[]).find(
+            (entry) => isRecord(entry) && entry.imageId === slide.imageId,
+          ) as Record<string, unknown> | undefined;
+          return {
+            imageId: slide.imageId,
+            text: typeof match?.text === "string" ? match.text.trim().slice(0, 1000) : slide.text,
+          };
+        })
+      : item.copy.slides;
+    const copy: ItemCopy = {
+      ...item.copy,
+      caption,
+      hashtags: edit.hashtags !== undefined ? normalizeHashtags(edit.hashtags) : item.copy.hashtags,
+      slides,
+    };
+    if (typeof edit.hook === "string") copy.hook = edit.hook.trim();
+    if (typeof edit.reelNotes === "string") copy.reelNotes = edit.reelNotes.trim();
+    copy.issues = checkCopy(copy, captionRequest(item));
+    patch.copy = copy;
+  }
+
+  return updateItem(id, patch);
+}
+
+export async function regenerateCopy(
+  id: string,
+  note: string,
+  emit: (event: CallEvent) => void = () => {},
+  provider: AIProvider = getAIProvider(),
+): Promise<PlanItem> {
+  const item = getItem(id);
+  if (item.status === "posted" || item.status === "rejected") {
+    throw new AgentError("Only a proposed or approved item can get new copy.", 409);
+  }
+  const copy = await writeItemCopy(provider, captionRequest(item, note.trim().slice(0, 300) || undefined), emit);
+  return updateItem(id, { copy, imageIds: copy.slides.map((slide) => slide.imageId) });
+}

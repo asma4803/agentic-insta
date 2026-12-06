@@ -1,6 +1,6 @@
-# Frame & Words
+# asmayy_captures content planner
 
-Turn a photograph into a story — an AI Instagram caption agent.
+An AI content planner for an Instagram photography page. It reviews what you have (your unused photos, your caption topics, your posting history), then proposes **what to post, when, and in which format** (single, carousel, story, or reel idea), with a caption and the reasoning for each post. You review every item. Nothing is published.
 
 ## Setup
 
@@ -21,6 +21,14 @@ NVIDIA_BASE_URL=https://integrate.api.nvidia.com/v1
 OPENAI_API_KEY=
 OPENAI_MODEL=gpt-4o-mini
 OPENAI_BASE_URL=https://api.openai.com/v1
+```
+
+Optional per-job models, when one model should not do everything:
+
+```
+VISION_MODEL=   # describing photos at ingest
+TEXT_MODEL=     # captions and JSON repair
+PLANNER_MODEL=  # the planning agent (needs tool calling; a stronger model plans better)
 ```
 
 Set **`NVIDIA_API_KEY`** or **`OPENAI_API_KEY`** (at least one). If both are set, **NVIDIA wins**. Model and base URL vars are optional. Use a **vision-capable** model (this app uploads a photo). `nvidia/nemotron-3.5-bolt-e4b` works on the public NIM endpoint. `meta/llama-3.2-11b-vision-instruct` is still listed, but calls to it often return 404 because that hosted model is not deployed for the key.
@@ -44,12 +52,63 @@ npm run dev
 
 Open [http://localhost:3000](http://localhost:3000).
 
-## Review and publishing
+## Photo library
 
-1. Choose a mood and draft a post. The agent only writes a draft. It never publishes.
-2. Review the images, their order, the caption, the hashtags, and the alt text. Edits save on their own.
-3. Approve the draft. Any later edit clears that approval.
-4. Publish sends the approved snapshot only. The page shows in progress, published, or failed, including Instagram’s error when publishing fails.
+1. Put photos in `content/inbox/` (JPEG, PNG, WebP, AVIF or TIFF; export HEIC and RAW as JPEG first).
+2. Click **Ingest new photos**. For each photo the app:
+   - skips it if the same photo is already in the library, either an identical file or a resized or recompressed copy (perceptual hash);
+   - applies the EXIF rotation, crops it to Instagram's 4:5 to 1.91:1 range (keeping the most interesting area), caps the width at 1440px, and saves it as a JPEG with metadata, including GPS, removed;
+   - asks the vision model for a description, subjects, moods, and one or two of the page's themes;
+   - saves the result in `content/library/images/files/` and marks it **unused**.
+3. Originals are never deleted. Each one moves to `content/inbox/processed/`, `duplicates/`, or `rejected/`. If an AI call fails, the photo stays in the inbox, so the next ingest tries it again.
+
+Each photo has one status: **unused**, **in a draft** (locked by that draft), **posted**, or **rejected**. The agent only picks unused photos, and a photo cannot be in two drafts. **Discard** (or **Draft again** on an unapproved draft) releases the draft's photos, and publishing marks them as posted.
+
+Library state is stored in `data/app.db` (SQLite, through Node's built-in `node:sqlite`). On first run it imports `content/library/images/manifest.json` and locks the photos used by the drafts already in `data/posts.json`. After that, the manifest is no longer read.
+
+## Caption topics
+
+Topics live in `content/library/topics/` as `.json` (the existing format) or as a markdown note:
+
+```markdown
+---
+theme: city-walk
+moods: [reflective, casual]
+hooks:
+  - The street keeps a little of the rain.
+avoid: [naming a neighborhood]
+---
+# City walk
+
+A quiet stretch of street: wet pavement, dusk light, or a narrow lane with lamps.
+```
+
+`theme` must be one of the `themes` in `content/page/instagram.json`. Moods are inspirational, funny, reflective, motivational, or casual. The id defaults to the file name, and the title defaults to the `#` heading.
+
+## Planning
+
+1. Choose the start date, the number of weeks (1 to 4), feed posts per week, the formats the planner may use, and a caption style. Optionally add a note, such as "keep the friendship photo for the weekend".
+2. **Make a plan.** The planning agent calls tools to read the page profile, the free posting slots, your topics, and your unused photos. It then places each post and submits the plan.
+   - It can only use your photos and topics. It has no tool that publishes anything.
+   - Code enforces these rules, whatever the model says:
+     - no photo is used twice;
+     - only real, future slots in the page's time zone;
+     - one feed post per day, and at most the weekly number per 7-day week;
+     - photo counts per format (single 1, carousel 2 to 10, story 1 to 3, reel 3 to 10);
+     - every photo matches its topic's theme.
+   - Before accepting the plan, the check flags shortfalls, the same theme back to back, and posts on consecutive days. The agent must fix them or explain why it kept them.
+3. Copy is written for each item to suit its format: a caption, hashtags and alt text for feed posts; overlay lines for stories; and a caption, on-screen hook and slideshow notes for reels. Captions in the same plan are checked so that none repeat each other.
+4. Review each item. You can approve it, reject it (its photos go back to the library), edit the caption, alt text, hashtags or time, regenerate the copy with a note, or **mark it as posted** after you post it yourself. Posted items become the history the next plan balances against.
+
+A new plan replaces the current plan's proposed items. Approved and posted items are kept.
+
+The plan's summary counts are written by code. The planner's own explanation is shown under it. Until Instagram is connected there's no engagement data, so posting times come from `postingWindows` in `content/page/instagram.json` (general defaults), and confidence is capped at "medium". The plan states this.
+
+Page settings in `content/page/instagram.json` include `timezone` (an IANA zone, for example `Asia/Karachi`) and `postingWindows` (`weekday` and `weekend` lists of local `HH:MM` times).
+
+## Publishing (not used yet)
+
+The planner doesn't publish. The publishing code below (`/api/posts/*`, `lib/instagram/*`) is kept for a later phase that publishes approved items.
 
 ### Connect the Instagram account
 

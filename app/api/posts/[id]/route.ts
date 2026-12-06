@@ -1,5 +1,5 @@
 import { agentErrorResponse, jsonError } from "@/lib/http";
-import { getPost, updatePost } from "@/lib/posts/store";
+import { deletePost, getPost, updatePost } from "@/lib/posts/store";
 
 export const runtime = "nodejs";
 
@@ -32,5 +32,15 @@ export async function PATCH(request: Request, context: RouteContext) {
     return Response.json({ post });
   } catch (error) {
     return agentErrorResponse(error, "The draft could not be updated.");
+  }
+}
+
+export async function DELETE(_request: Request, context: RouteContext) {
+  try {
+    const { id } = await context.params;
+    await deletePost(id);
+    return Response.json({ deleted: id });
+  } catch (error) {
+    return agentErrorResponse(error, "The draft could not be discarded.");
   }
 }

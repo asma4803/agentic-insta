@@ -1,0 +1,160 @@
+import { getAIProvider, type AIProvider } from "@/lib/ai/provider";
+import { getDb, transaction } from "@/lib/db";
+import { loadImages, loadInstagramPage, loadTopics } from "@/lib/library/content";
+import { runPlanner } from "@/lib/planner/agent";
+import { writeItemCopy } from "@/lib/planner/captions";
+import { buildPageProfile } from "@/lib/planner/pageProfile";
+import { addDays, isValidDay, localDay } from "@/lib/planner/schedule";
+import {
+  itemLockOwner,
+  listApprovedItems,
+  retireProposedItems,
+  savePlan,
+  type NewPlanItem,
+} from "@/lib/planner/store";
+import { AgentError, CAPTION_STYLES, type CallEvent, type CaptionStyle } from "@/types/agent";
+import { FEED_FORMATS, PLAN_FORMATS, type Plan, type PlanFormat, type PlanSettings } from "@/types/plan";
+
+export function validatePlanSettings(raw: unknown, timeZone: string): PlanSettings {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new AgentError("The plan settings were not valid.", 400);
+  }
+  const record = raw as Record<string, unknown>;
+  const today = localDay(new Date(), timeZone);
+
+  const startDate = typeof record.startDate === "string" && record.startDate ? record.startDate : addDays(today, 1);
+  if (!isValidDay(startDate)) throw new AgentError("Choose a valid start date.", 400);
+  if (startDate < today) throw new AgentError("The plan cannot start in the past.", 400);
+
+  const weeks = Number(record.weeks ?? 2);
+  if (!Number.isInteger(weeks) || weeks < 1 || weeks > 4) {
+    throw new AgentError("Plan for 1 to 4 weeks.", 400);
+  }
+  const postsPerWeek = Number(record.postsPerWeek ?? 3);
+  if (!Number.isInteger(postsPerWeek) || postsPerWeek < 1 || postsPerWeek > 7) {
+    throw new AgentError("Choose 1 to 7 posts per week.", 400);
+  }
+
+  const formats = (Array.isArray(record.formats) ? record.formats : [...PLAN_FORMATS]).filter(
+    (format): format is PlanFormat => typeof format === "string" && (PLAN_FORMATS as readonly string[]).includes(format),
+  );
+  if (!formats.some((format) => FEED_FORMATS.includes(format))) {
+    throw new AgentError("Allow at least one feed format: single, carousel, or reel.", 400);
+  }
+
+  const style = typeof record.style === "string" ? record.style : "Minimal";
+  if (!(CAPTION_STYLES as readonly string[]).includes(style)) {
+    throw new AgentError("Choose a caption style.", 400);
+  }
+
+  const note = typeof record.note === "string" ? record.note.trim().slice(0, 500) : "";
+  return { startDate, weeks, postsPerWeek, formats: [...new Set(formats)], style: style as CaptionStyle, note };
+}
+
+/** Counts written by code, so the summary never misstates what the plan contains. */
+function factualSummary(
+  items: Awaited<ReturnType<typeof runPlanner>>["items"],
+  availablePhotos: number,
+  settings: PlanSettings,
+): string {
+  const tally = (values: string[]) =>
+    Object.entries(
+      values.reduce<Record<string, number>>((acc, value) => ({ ...acc, [value]: (acc[value] ?? 0) + 1 }), {}),
+    )
+      .map(([value, count]) => `${value} ×${count}`)
+      .join(", ");
+  const feed = items.filter((item) => FEED_FORMATS.includes(item.format));
+  const start = Date.parse(`${settings.startDate}T00:00:00Z`);
+  const perWeek = Array.from({ length: settings.weeks }, (_, week) =>
+    feed.filter((item) => Math.floor((Date.parse(`${item.slot.day}T00:00:00Z`) - start) / (7 * 86_400_000)) === week).length,
+  );
+  const used = new Set(items.flatMap((item) => item.photoIds)).size;
+  return [
+    `${feed.length} feed post${feed.length === 1 ? "" : "s"} (${perWeek.map((n, week) => `week ${week + 1}: ${n}`).join(", ")})` +
+      (items.length > feed.length ? ` and ${items.length - feed.length} stor${items.length - feed.length === 1 ? "y" : "ies"}` : "") +
+      ".",
+    `Formats: ${tally(items.map((item) => item.format))}. Themes: ${tally(items.map((item) => item.topic.theme))}.`,
+    `Uses ${used} of ${availablePhotos} available photo${availablePhotos === 1 ? "" : "s"}.`,
+  ].join(" ");
+}
+
+/** Photo-lock owners of proposals in the current plan; a new plan replaces them, so their photos are fair game. */
+function replaceableOwners(): Set<string> {
+  const rows = getDb()
+    .prepare(
+      "SELECT pi.id FROM plan_items pi JOIN plans p ON p.id = pi.plan_id WHERE p.status = 'active' AND pi.status = 'proposed'",
+    )
+    .all() as Array<{ id: string }>;
+  return new Set(rows.map((row) => itemLockOwner(row.id)));
+}
+
+export async function createPlan(
+  rawSettings: unknown,
+  emit: (event: CallEvent) => void,
+  provider: AIProvider = getAIProvider(),
+): Promise<Plan> {
+  const page = loadInstagramPage();
+  const settings = validatePlanSettings(rawSettings, page.timezone);
+  const topics = loadTopics();
+  const replaceable = replaceableOwners();
+  const photos = loadImages().filter(
+    (image) =>
+      image.status === "available" ||
+      (image.status === "locked" && image.lockedBy !== undefined && replaceable.has(image.lockedBy)),
+  );
+  if (photos.length === 0) {
+    throw new AgentError("There are no unused photos to plan with. Ingest new photos first.", 409);
+  }
+
+  const profile = buildPageProfile(page, topics);
+  const result = await runPlanner(
+    { page, profile, settings, topics, photos, approved: listApprovedItems() },
+    provider,
+    emit,
+  );
+
+  const byId = new Map(photos.map((photo) => [photo.id, photo]));
+  const items: NewPlanItem[] = [];
+  for (const item of result.items) {
+    const copy = await writeItemCopy(
+      provider,
+      {
+        page,
+        format: item.format,
+        topic: item.topic,
+        mood: item.mood,
+        style: settings.style,
+        photos: item.photoIds.map((id) => byId.get(id)!),
+        note: settings.note,
+        otherCaptions: items.map((done) => done.copy.caption).filter(Boolean),
+      },
+      emit,
+    );
+    items.push({
+      scheduledAt: item.slot.at,
+      format: item.format,
+      topicId: item.topic.id,
+      topicTitle: item.topic.title,
+      mood: item.mood,
+      // The copy step may have put the photos in a better sequence.
+      imageIds: copy.slides.map((slide) => slide.imageId),
+      reasoning: item.reasoning,
+      confidence: item.confidence,
+      copy,
+    });
+  }
+
+  // Replace the previous proposals and save the new plan in one step.
+  return transaction(getDb(), () => {
+    retireProposedItems();
+    return savePlan({
+      settings,
+      timezone: page.timezone,
+      summary: factualSummary(result.items, photos.length, settings) + (result.summary ? `\n\nPlanner's note: ${result.summary}` : ""),
+      dataNotes: profile.dataNotes,
+      model: result.model,
+      trace: result.trace,
+      items,
+    });
+  });
+}

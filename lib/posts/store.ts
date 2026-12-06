@@ -2,6 +2,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "fs";
 import path from "path";
 import { randomUUID } from "crypto";
 
+import { markImagesPosted, syncPostLocks } from "@/lib/library/images";
 import { applyEdits, sameContent, validatePostEdits } from "@/lib/posts/edits";
 import { AgentError, type PostDraft, type PostStatus, type StoredPost } from "@/types/agent";
 
@@ -55,6 +56,10 @@ function cloneDraft(draft: PostDraft): PostDraft {
   };
 }
 
+function imageIdsOf(draft: PostDraft): string[] {
+  return draft.slides.map((slide) => slide.imageId);
+}
+
 function requirePost(posts: StoredPost[], id: string): StoredPost {
   const post = posts.find((item) => item.id === id);
   if (!post) {
@@ -83,8 +88,15 @@ export function createPost(draft: PostDraft): Promise<StoredPost> {
       status: "draft",
       draft: cloneDraft(draft),
     };
+    // Claim the photos first: this fails if another draft already holds one.
+    syncPostLocks(post.id, imageIdsOf(draft));
     posts.push(post);
-    writePosts(posts);
+    try {
+      writePosts(posts);
+    } catch (error) {
+      syncPostLocks(post.id, []);
+      throw error;
+    }
     return post;
   });
 }
@@ -106,12 +118,27 @@ export function updatePost(id: string, raw: unknown): Promise<StoredPost> {
       return post;
     }
 
+    // Edits can drop a slide; give that photo back to the library.
+    syncPostLocks(post.id, imageIdsOf(next));
     post.draft = next;
     post.status = "draft";
     clearPublication(post);
     post.updatedAt = new Date().toISOString();
     writePosts(posts);
     return post;
+  });
+}
+
+/** Remove a post that has not gone to Instagram and give its photos back to the library. */
+export function deletePost(id: string): Promise<void> {
+  return withLock(() => {
+    const posts = readPosts();
+    const post = requirePost(posts, id);
+    if (post.status === "publishing" || post.status === "published") {
+      throw new AgentError("A post that is publishing or published cannot be discarded.", 409);
+    }
+    syncPostLocks(post.id, []);
+    writePosts(posts.filter((item) => item.id !== id));
   });
 }
 
@@ -165,6 +192,7 @@ export function markPublished(
     post.publishedAt = now;
     post.updatedAt = now;
     writePosts(posts);
+    markImagesPosted(imageIdsOf(post.approvedSnapshot ?? post.draft));
     return post;
   });
 }
