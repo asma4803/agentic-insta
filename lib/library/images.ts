@@ -18,6 +18,7 @@ interface ImageRow {
   subjects: string;
   status: ImageStatus;
   locked_by: string | null;
+  instagram_media_id: string | null;
 }
 
 function parseList(value: string): string[] {
@@ -43,10 +44,11 @@ function toRecord(row: ImageRow): ImageRecord {
     status: row.status,
   };
   if (row.locked_by) record.lockedBy = row.locked_by;
+  if (row.instagram_media_id) record.instagramMediaId = row.instagram_media_id;
   return record;
 }
 
-const RECORD_COLUMNS = "id, file, description, themes, moods, subjects, status, locked_by";
+const RECORD_COLUMNS = "id, file, description, themes, moods, subjects, status, locked_by, instagram_media_id";
 
 export function listImages(): ImageRecord[] {
   const rows = getDb()
@@ -112,6 +114,8 @@ export interface NewImage {
   sourceSha256: string;
   sha256: string;
   phash: string;
+  /** dHash of the original before cropping, for matching Instagram copies. */
+  sourcePhash: string;
   width: number;
   height: number;
   description: string;
@@ -125,9 +129,9 @@ export function insertImage(image: NewImage) {
   getDb()
     .prepare(`
       INSERT INTO images
-        (id, file, source_name, source_sha256, sha256, phash, width, height,
+        (id, file, source_name, source_sha256, sha256, phash, source_phash, width, height,
          description, themes, moods, subjects, status, ingested_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?)
     `)
     .run(
       image.id,
@@ -136,6 +140,7 @@ export function insertImage(image: NewImage) {
       image.sourceSha256,
       image.sha256,
       image.phash,
+      image.sourcePhash,
       image.width,
       image.height,
       image.description,
@@ -200,8 +205,9 @@ export function syncPostLocks(postId: string, imageIds: string[]) {
     const held = db
       .prepare("SELECT id FROM images WHERE status = 'locked' AND locked_by = ?")
       .all(postId) as Array<{ id: string }>;
+    // A released photo that the Instagram sync found on the page is posted, not unused.
     const release = db.prepare(
-      "UPDATE images SET status = 'available', locked_by = NULL, updated_at = ? WHERE id = ?",
+      "UPDATE images SET status = CASE WHEN instagram_media_id IS NULL THEN 'available' ELSE 'posted' END, locked_by = NULL, updated_at = ? WHERE id = ?",
     );
     for (const { id } of held) {
       if (!wanted.has(id)) release.run(now, id);
@@ -234,4 +240,76 @@ export function imageStatusCounts(): Record<ImageStatus, number> {
     .all() as Array<{ status: ImageStatus; n: number }>;
   for (const row of rows) counts[row.status] = row.n;
   return counts;
+}
+
+/**
+ * dHash distance at or below which a library photo counts as the same as an Instagram copy.
+ * Measured on this account: Instagram copies vs re-encoded or 2%-cropped versions scored 0-8;
+ * different posts scored 9 or more except for a handful of reposts and near-identical shots.
+ */
+export const INSTAGRAM_MATCH_DISTANCE = 8;
+
+export interface InstagramMatchResult {
+  /** Unused photos now marked posted. */
+  markedPosted: string[];
+  /** Photos held by a plan item or post that are already on Instagram. */
+  conflicts: Array<{ imageId: string; lockedBy: string; mediaId: string }>;
+}
+
+/**
+ * Match every hashed Instagram photo against the library. A match records the Instagram post on
+ * the photo; an unused photo becomes posted. Held photos keep their lock (the user decides) and
+ * are reported, and they become posted when released.
+ */
+export function matchLibraryToInstagram(): InstagramMatchResult {
+  const db = getDb();
+  return transaction(db, () => {
+    const library = db
+      .prepare("SELECT id, phash, source_phash, status, locked_by, instagram_media_id FROM images WHERE phash IS NOT NULL")
+      .all() as Array<{
+        id: string;
+        phash: string;
+        source_phash: string | null;
+        status: ImageStatus;
+        locked_by: string | null;
+        instagram_media_id: string | null;
+      }>;
+    const remote = db
+      .prepare("SELECT m.media_id, m.position, m.phash, i.posted_at FROM ig_media_images m JOIN ig_media i ON i.id = m.media_id ORDER BY i.posted_at")
+      .all() as Array<{ media_id: string; position: number; phash: string; posted_at: string }>;
+
+    const now = new Date().toISOString();
+    const setRemote = db.prepare("UPDATE ig_media_images SET image_id = ?, distance = ? WHERE media_id = ? AND position = ?");
+    // Earliest post wins, so a photo reposted later still points at its first appearance.
+    const firstMedia = new Map<string, string>();
+    for (const entry of remote) {
+      let best: { id: string; distance: number } | null = null;
+      for (const image of library) {
+        // Compare with both the library crop and the uncropped original; the closer one counts.
+        const distance = Math.min(
+          hammingDistance(entry.phash, image.phash),
+          image.source_phash ? hammingDistance(entry.phash, image.source_phash) : 64,
+        );
+        if (distance <= INSTAGRAM_MATCH_DISTANCE && (!best || distance < best.distance)) best = { id: image.id, distance };
+      }
+      setRemote.run(best?.id ?? null, best?.distance ?? null, entry.media_id, entry.position);
+      if (best && !firstMedia.has(best.id)) firstMedia.set(best.id, entry.media_id);
+    }
+
+    const result: InstagramMatchResult = { markedPosted: [], conflicts: [] };
+    const record = db.prepare("UPDATE images SET instagram_media_id = ?, updated_at = ? WHERE id = ?");
+    const post = db.prepare("UPDATE images SET status = 'posted', locked_by = NULL, updated_at = ? WHERE id = ?");
+    for (const image of library) {
+      const mediaId = firstMedia.get(image.id) ?? null;
+      if (mediaId !== image.instagram_media_id) record.run(mediaId, now, image.id);
+      if (!mediaId) continue;
+      if (image.status === "available") {
+        post.run(now, image.id);
+        result.markedPosted.push(image.id);
+      } else if (image.status === "locked" && image.locked_by) {
+        result.conflicts.push({ imageId: image.id, lockedBy: image.locked_by, mediaId });
+      }
+    }
+    return result;
+  });
 }

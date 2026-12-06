@@ -94,15 +94,33 @@ A quiet stretch of street: wet pavement, dusk light, or a narrow lane with lamps
      - no photo is used twice;
      - only real, future slots in the page's time zone;
      - one feed post per day, and at most the weekly number per 7-day week;
+     - no feed posts on back-to-back days while that week still has a free day that isn't next to one;
      - photo counts per format (single 1, carousel 2 to 10, story 1 to 3, reel 3 to 10);
      - every photo matches its topic's theme.
-   - Before accepting the plan, the check flags shortfalls, the same theme back to back, and posts on consecutive days. The agent must fix them or explain why it kept them.
+   - Before accepting the plan, the check flags shortfalls and the same theme back to back. The agent must fix them or explain why it kept them.
 3. Copy is written for each item to suit its format: a caption, hashtags and alt text for feed posts; overlay lines for stories; and a caption, on-screen hook and slideshow notes for reels. Captions in the same plan are checked so that none repeat each other.
 4. Review each item. You can approve it, reject it (its photos go back to the library), edit the caption, alt text, hashtags or time, regenerate the copy with a note, or **mark it as posted** after you post it yourself. Posted items become the history the next plan balances against.
 
 A new plan replaces the current plan's proposed items. Approved and posted items are kept.
 
-The plan's summary counts are written by code. The planner's own explanation is shown under it. Until Instagram is connected there's no engagement data, so posting times come from `postingWindows` in `content/page/instagram.json` (general defaults), and confidence is capped at "medium". The plan states this.
+The plan's summary counts are written by code. The planner's own explanation is shown under it.
+
+Posting times always come from `postingWindows` in `content/page/instagram.json`. Once Instagram is synced, every slot is labelled with your own history for its time of day and weekday, and the planner picks between slots using those numbers. Without a sync it has only the general windows. Either way, confidence is capped at "medium" until reach and saves are available. The plan's data notes say which case applies.
+
+## Instagram page review
+
+**Sync Instagram** (requires the connection below) reads every feed post and reel on the account:
+- It stores the caption, date, format, and like and comment counts.
+- It hashes each photo, or the cover of a video, and matches it against the library. The match uses dHash with a distance of at most 8, so resized and recompressed copies still match. Each library photo is compared both as it was cropped for the library and as its uncropped original, because Instagram often keeps the original framing (for example 3:4).
+- A matched photo that was unused is marked posted, so no plan uses it again.
+- A matched photo that is held by a plan item stays where it is and is listed as a conflict, so you can reject or edit that item. If it's released later, it becomes posted, not unused.
+- Photos ingested later are matched against the last sync straight away.
+
+The first sync downloads every photo, which takes about a minute for 300 posts. Later syncs only hash new posts and refresh the counts.
+
+The review shows your cadence, your format mix, and median likes + comments by format, time of day and weekday over the last 180 days. Groups with fewer than 5 posts are faded and the planner is told they're too small to compare. Reach, saves and follower activity need the `instagram_manage_insights` permission; they are not read yet.
+
+Matching compares whole images. A photo cropped very differently on Instagram than both its original and its library version may not match. The 8 sample photos from the original manifest have no original hash. If you see a photo you've already posted come up in a plan, reject it.
 
 Page settings in `content/page/instagram.json` include `timezone` (an IANA zone, for example `Asia/Karachi`) and `postingWindows` (`weekday` and `weekend` lists of local `HH:MM` times).
 

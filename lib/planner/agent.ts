@@ -7,8 +7,9 @@ import {
   type ToolSpec,
 } from "@/lib/ai/provider";
 import type { PageProfile } from "@/lib/planner/pageProfile";
-import { buildSlots, localDay, type Slot } from "@/lib/planner/schedule";
-import { AgentError, MOODS, type CallEvent, type ImageRecord, type InstagramPage, type Mood, type Topic } from "@/types/agent";
+import { timeOfDay, WEEKDAYS } from "@/lib/instagram/review";
+import { addDays, buildSlots, localDay, type Slot } from "@/lib/planner/schedule";
+import { AgentError, MOODS, type CallEvent, type ImageRecord, type InstagramPage, type Mood, type ReviewGroup, type Topic } from "@/types/agent";
 import {
   CONFIDENCE_LEVELS,
   FEED_FORMATS,
@@ -21,7 +22,8 @@ import {
   type PlanTraceStep,
 } from "@/types/plan";
 
-const MAX_TURNS = 24;
+// Small models re-list photos and retry refused items; 32 turns leaves room for that and for finish.
+const MAX_TURNS = 32;
 const MIN_REASONING = 20;
 
 type Emit = (event: CallEvent) => void;
@@ -140,7 +142,7 @@ const TOOLS: ToolSpec[] = [
       properties: {
         summary: {
           type: "string",
-          description: "Two to four sentences: the overall rhythm, the mix of themes and formats, and any shortfall or data gap.",
+          description: "Two to four sentences on why the plan is shaped this way: what the history suggested, the theme and format choices, and any shortfall with its reason. Do not restate post counts or per-week numbers; the app shows those.",
         },
       },
       required: ["summary"],
@@ -168,12 +170,19 @@ function systemPrompt(session: Session): string {
     "- Single: one photo strong enough to stand alone.",
     "- Carousel: 2-10 photos that belong together (same theme, a sequence, matching light). Carousels tend to earn saves.",
     "- Reel: a slideshow of 3-10 photos with motion or a clear progression; only when there are enough related photos.",
-    `- At most ${settings.postsPerWeek} feed posts in each 7-day week of the plan; avoid posting on back-to-back days when there is room.`,
+    `- At most ${settings.postsPerWeek} feed posts in each 7-day week of the plan, never on back-to-back days while the week has room (slots with nextToFeedPost true are refused then).`,
     "- Every photo in an item must have the topic's theme.",
     "- Vary themes and moods across consecutive posts. Match each photo's mood to the topic.",
     "- Don't spend all strong photos in the first week; keep the schedule sustainable.",
     "- If there are not enough photos for the target, plan fewer and say so in the summary.",
-    "- Be honest in reasoning: without engagement data, timing comes from general posting windows.",
+    ...(session.profile.performance
+      ? [
+          "- The page profile includes the account's Instagram history: recent posts (avoid repeating what was just posted), cadence, and likes + comments by format, weekday, and time of day.",
+          "- Each posting slot carries a history line for its time of day and weekday. Between free slots, prefer the one whose history is stronger, and say which numbers you used (e.g. \"evening: median 12 vs afternoon 7\"). Never claim a slot's time is something it is not.",
+          "- The format medians are a hint for choosing between formats when the photos allow more than one.",
+          `- Groups with enoughData false (fewer than ${session.profile.performance.minGroupSize} posts) are too small to compare. There is no reach or saves data, so differences are hints, not proof.`,
+        ]
+      : ["- Be honest in reasoning: without engagement data, timing comes from general posting windows."]),
     "",
     "Process: call get_page_profile, list_posting_slots, list_topics, and list_photos; then add_item for each post; then finish.",
   ]
@@ -203,6 +212,25 @@ function feedDays(session: Session, exceptRef?: string): Set<string> {
 
 function takenSlotIds(session: Session): Set<string> {
   return new Set(session.items.map((item) => item.slot.id));
+}
+
+/**
+ * Free slots in the same plan week whose day has no feed post and no feed post on either side.
+ * Empty when slot's day is not next to a feed post, or when no better day exists.
+ */
+function spacedAlternatives(session: Session, slot: Slot): string[] {
+  const busy = feedDays(session);
+  const isolated = (day: string) => !busy.has(day) && !busy.has(addDays(day, -1)) && !busy.has(addDays(day, 1));
+  if (isolated(slot.day)) return [];
+  const week = weekOf(session, slot.day);
+  const taken = takenSlotIds(session);
+  const approvedAt = new Set(session.approved.map((item) => item.scheduledAt));
+  const days = new Set(
+    session.slots
+      .filter((other) => weekOf(session, other.day) === week && !taken.has(other.id) && !approvedAt.has(other.at) && isolated(other.day))
+      .map((other) => other.day),
+  );
+  return [...days];
 }
 
 /** 0 for the first 7 days of the plan, 1 for the next 7, and so on. */
@@ -244,8 +272,29 @@ function listSlots(session: Session): string {
       id: slot.id,
       label: slot.label,
       dayHasFeedPost: busy.has(slot.day),
+      nextToFeedPost: busy.has(addDays(slot.day, -1)) || busy.has(addDays(slot.day, 1)),
+      ...slotHistory(session, slot),
     })),
   );
+}
+
+/** What the account's own history says about this slot's time of day and weekday, when there is enough of it. */
+function slotHistory(session: Session, slot: Slot): { history?: string } {
+  const engagement = session.profile.performance;
+  if (!engagement) return {};
+  const describe = (label: string, group: ReviewGroup | undefined) =>
+    group
+      ? `${label}: median ${group.medianEngagement} likes+comments over ${group.posts} posts${group.enoughData ? "" : " (too few to compare)"}`
+      : `${label}: no posts`;
+  const time = timeOfDay(slot.id.slice(11));
+  const weekday = WEEKDAYS[new Date(`${slot.day}T00:00:00Z`).getUTCDay()]!;
+  return {
+    history: [
+      describe(time, engagement.byTimeOfDay.find((group) => group.name === time)),
+      describe(weekday, engagement.byWeekday.find((group) => group.name === weekday)),
+      `account median ${engagement.median}`,
+    ].join("; "),
+  };
 }
 
 function listPhotos(session: Session, args: Record<string, unknown>): string {
@@ -286,6 +335,13 @@ function addItem(session: Session, args: Record<string, unknown>): string {
     problems.push(
       `Week ${weekOf(session, slot.day) + 1} already has ${session.settings.postsPerWeek} feed posts. Use a slot in another week so the plan stays evenly spread.`,
     );
+  } else if (format && FEED_FORMATS.includes(format)) {
+    const spread = spacedAlternatives(session, slot);
+    if (spread.length > 0) {
+      problems.push(
+        `${slot.day} is the day before or after another feed post, and week ${weekOf(session, slot.day) + 1} still has free days that are not: ${spread.join(", ")}. Use one of those.`,
+      );
+    }
   }
 
   const photoIds = Array.isArray(args.photoIds)
@@ -336,16 +392,30 @@ function addItem(session: Session, args: Record<string, unknown>): string {
   }
 
   if (problems.length > 0 || !slot || !format || !topic || !mood || !confidence) {
-    return `Not added. ${problems.join(" ")}`;
+    // Small models retry used photos in a loop; name what is left so they don't have to call list_photos again.
+    const photoProblem = photoIds.some((id) => used.has(id) || !session.photos.some((photo) => photo.id === id));
+    const left = session.photos.filter((photo) => !used.has(photo.id));
+    const hint = photoProblem
+      ? left.length
+        ? ` Unused photos left: ${left.map((photo) => `${photo.id} (${photo.themes.join("/")})`).join(", ")}.`
+        : " Every photo is used; call finish."
+      : "";
+    return `Not added. ${problems.join(" ")}${hint}`;
   }
 
-  // Without engagement data nobody can be highly confident about timing or reach.
-  const capped: Confidence = session.profile.performance === null && confidence === "high" ? "medium" : confidence;
+  // Likes and comments alone (no reach or saves) never justify high confidence about timing or reach.
+  const capped: Confidence = !session.profile.performance?.includesReachAndSaves && confidence === "high" ? "medium" : confidence;
   const ref = `item-${session.nextRef++}`;
   session.items.push({ ref, slot, format, photoIds, topic, mood, reasoning, confidence: capped });
   const feed = countFeed(session);
   const weeks = Array.from({ length: session.settings.weeks }, (_, week) => `week ${week + 1}: ${feedInWeek(session, week)}`);
-  return `Added ${ref}: ${format} on ${slot.label}, ${photoIds.join(", ")}, topic ${topic.id}. Feed posts: ${feed} of ${session.feedTarget} (${weeks.join(", ")}; at most ${session.settings.postsPerWeek} per week).`;
+  return `Added ${ref}: ${format} on ${slot.label}, ${photoIds.join(", ")}, topic ${topic.id}. Feed posts: ${feed} of ${session.feedTarget} (${weeks.join(", ")}; at most ${session.settings.postsPerWeek} per week).${
+    feed >= session.feedTarget
+      ? session.settings.formats.includes("story")
+        ? " The feed target is reached: add stories if they help, then call finish with a summary."
+        : " The feed target is reached: call finish now with a short summary."
+      : ""
+  }`;
 }
 
 function removeItem(session: Session, args: Record<string, unknown>): string {

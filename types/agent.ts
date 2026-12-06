@@ -68,6 +68,8 @@ export interface ImageRecord {
   subjects: string[];
   status: ImageStatus;
   lockedBy?: string;
+  /** Instagram post this photo was found in by the sync. */
+  instagramMediaId?: string;
 }
 
 export interface LibraryStats {
@@ -79,6 +81,66 @@ export type IngestOutcome =
   | { file: string; status: "ingested"; imageId: string; notes: string[] }
   | { file: string; status: "duplicate"; duplicateOf: string; reason: string }
   | { file: string; status: "failed"; reason: string };
+
+export interface InstagramSyncReport {
+  syncedAt: string;
+  posts: number;
+  newPosts: number;
+  removedPosts: number;
+  photosHashed: number;
+  unreadablePhotos: number;
+  /** Library photos found on Instagram, in total. */
+  matchedPhotos: number;
+  /** Unused photos this sync marked as posted. */
+  markedPosted: string[];
+  /** Photos held by a plan item or post that are already on Instagram. */
+  conflicts: Array<{ imageId: string; lockedBy: string; mediaId: string }>;
+}
+
+export interface ReviewGroup {
+  name: string;
+  posts: number;
+  medianEngagement: number;
+  /** False when the group has too few posts to compare with others. */
+  enoughData: boolean;
+}
+
+export interface ReviewPost {
+  when: string;
+  format: "single" | "carousel" | "reel";
+  caption: string;
+  likes: number | null;
+  comments: number | null;
+  /** Themes of the library photos this post matched; empty when none matched. */
+  themes: string[];
+  permalink: string | null;
+}
+
+export interface InstagramEngagement {
+  metric: string;
+  includesReachAndSaves: boolean;
+  windowDays: number;
+  posts: number;
+  median: number;
+  byFormat: ReviewGroup[];
+  byWeekday: ReviewGroup[];
+  byTimeOfDay: ReviewGroup[];
+  minGroupSize: number;
+}
+
+export interface InstagramReview {
+  syncedAt: string;
+  totalPosts: number;
+  firstPost: string | null;
+  lastPost: string | null;
+  daysSinceLastPost: number | null;
+  cadence: { last30Days: number; last90Days: number; perWeekLast12Weeks: number };
+  formatsLast90Days: Record<string, number>;
+  engagement: InstagramEngagement;
+  topPosts: ReviewPost[];
+  recent: ReviewPost[];
+  captions: { medianWords: number; topHashtags: Array<{ tag: string; uses: number }> };
+}
 
 export interface IngestReport {
   outcomes: IngestOutcome[];

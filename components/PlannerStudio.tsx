@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { ActivityPanel } from "@/components/ActivityPanel";
 import { GenerateButton } from "@/components/GenerateButton";
+import { InstagramPanel } from "@/components/InstagramPanel";
 import { LibraryPanel } from "@/components/LibraryPanel";
 import { PlanItemCard } from "@/components/PlanItemCard";
 import { StyleSelector } from "@/components/StyleSelector";
@@ -159,6 +160,7 @@ export function PlannerStudio({ page, timeZone, defaultStartDate, initialLibrary
       </header>
 
       <div className="space-y-10">
+        <InstagramPanel disabled={loading} onSynced={refreshLibrary} />
         <LibraryPanel refreshKey={libraryRefresh} disabled={loading} onProblemChange={setLibraryProblem} />
 
         <section className="space-y-6">

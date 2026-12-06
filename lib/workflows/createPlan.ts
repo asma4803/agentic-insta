@@ -99,8 +99,10 @@ export async function createPlan(
   const replaceable = replaceableOwners();
   const photos = loadImages().filter(
     (image) =>
-      image.status === "available" ||
-      (image.status === "locked" && image.lockedBy !== undefined && replaceable.has(image.lockedBy)),
+      // A photo the Instagram sync found on the page is never planned again, even if a proposal holds it.
+      image.instagramMediaId === undefined &&
+      (image.status === "available" ||
+        (image.status === "locked" && image.lockedBy !== undefined && replaceable.has(image.lockedBy))),
   );
   if (photos.length === 0) {
     throw new AgentError("There are no unused photos to plan with. Ingest new photos first.", 409);

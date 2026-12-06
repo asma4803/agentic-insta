@@ -10,6 +10,7 @@ import {
   imageStatusCounts,
   insertImage,
   listImagesMissingHashes,
+  matchLibraryToInstagram,
   saveImageHashes,
   uniqueImageId,
 } from "@/lib/library/images";
@@ -64,7 +65,8 @@ function moveOriginal(name: string, folder: string) {
 }
 
 /** Fill hashes and sizes for images that came from the old manifest. */
-async function backfillHashes(): Promise<number> {
+/** Hash library photos that have none yet (legacy manifest photos). */
+export async function backfillHashes(): Promise<number> {
   let count = 0;
   for (const image of listImagesMissingHashes()) {
     const absolute = resolveImageFile(image);
@@ -143,6 +145,7 @@ async function ingestOne(
       sourceSha256,
       sha256: sha256(normalized.bytes),
       phash,
+      sourcePhash: await dHash(original),
       width: normalized.width,
       height: normalized.height,
       description: tags.description,
@@ -196,6 +199,8 @@ export async function ingestLibrary(provider: AIProvider = getAIProvider()): Pro
       }
     }
 
+    // New photos may already be on Instagram; the last sync's hashes say so.
+    matchLibraryToInstagram();
     return { outcomes, backfilled };
   } finally {
     globalForIngest.__ingestRunning = false;

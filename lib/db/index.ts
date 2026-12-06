@@ -79,6 +79,40 @@ const MIGRATIONS: string[] = [
   CREATE INDEX plan_items_plan ON plan_items (plan_id);
   CREATE INDEX plan_items_status ON plan_items (status, scheduled_at);
   `,
+  `
+  -- Posts already on Instagram, read from the Graph API. like_count and comments_count are
+  -- the public counts; reach and saves need the insights permission and are not stored yet.
+  CREATE TABLE ig_media (
+    id              TEXT PRIMARY KEY,
+    media_type      TEXT NOT NULL,
+    product_type    TEXT,
+    caption         TEXT NOT NULL DEFAULT '',
+    permalink       TEXT,
+    posted_at       TEXT NOT NULL,
+    like_count      INTEGER,
+    comments_count  INTEGER,
+    slide_count     INTEGER NOT NULL DEFAULT 1,
+    hashed          INTEGER NOT NULL DEFAULT 0,
+    synced_at       TEXT NOT NULL
+  );
+  CREATE INDEX ig_media_posted ON ig_media (posted_at);
+
+  -- One row per photo (or video cover) in a post, with its dHash and the library photo it matches.
+  CREATE TABLE ig_media_images (
+    media_id  TEXT NOT NULL REFERENCES ig_media (id) ON DELETE CASCADE,
+    position  INTEGER NOT NULL,
+    phash     TEXT NOT NULL,
+    image_id  TEXT,
+    distance  INTEGER,
+    PRIMARY KEY (media_id, position)
+  );
+
+  -- Set when a library photo is found on Instagram, whatever its status.
+  ALTER TABLE images ADD COLUMN instagram_media_id TEXT;
+  -- dHash of the uncropped original. Instagram often has the original framing (e.g. 3:4), which
+  -- the library's 4:5 crop no longer matches closely. Null for photos ingested before this.
+  ALTER TABLE images ADD COLUMN source_phash TEXT;
+  `,
 ];
 
 const globalForDb = globalThis as typeof globalThis & { __appDb?: DatabaseSync };
@@ -123,14 +157,14 @@ function migrate(db: DatabaseSync) {
   }
 }
 
-function getMeta(db: DatabaseSync, key: string): string | undefined {
+export function getMeta(db: DatabaseSync, key: string): string | undefined {
   const row = db.prepare("SELECT value FROM meta WHERE key = ?").get(key) as
     | { value: string }
     | undefined;
   return row?.value;
 }
 
-function setMeta(db: DatabaseSync, key: string, value: string) {
+export function setMeta(db: DatabaseSync, key: string, value: string) {
   db.prepare(
     "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
   ).run(key, value);

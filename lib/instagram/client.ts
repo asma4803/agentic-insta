@@ -25,15 +25,22 @@ async function graphFetch(
     body = JSON.stringify(init?.body ?? {});
   }
 
-  let response: Response;
-  try {
-    response = await fetch(url, {
-      method,
-      headers,
-      body,
-      signal: AbortSignal.timeout(30_000),
-    });
-  } catch {
+  let response: Response | null = null;
+  // Reads are retried once: the first connection to Meta sometimes times out while
+  // IPv6 and IPv4 are tried. Writes are never retried, so nothing is created twice.
+  for (let attempt = 0; attempt < (method === "GET" ? 2 : 1) && !response; attempt += 1) {
+    try {
+      response = await fetch(url, {
+        method,
+        headers,
+        body,
+        signal: AbortSignal.timeout(30_000),
+      });
+    } catch {
+      response = null;
+    }
+  }
+  if (!response) {
     throw new AgentError("Could not reach Instagram. Check the network and try again.", 502);
   }
 
@@ -151,4 +158,83 @@ export async function readPublishingQuota(
     throw new AgentError("Instagram returned an incomplete publishing quota.", 502);
   }
   return { usage, total };
+}
+
+export interface RemoteMedia {
+  id: string;
+  mediaType: string;
+  productType: string | null;
+  caption: string;
+  permalink: string | null;
+  postedAt: string;
+  likeCount: number | null;
+  commentsCount: number | null;
+  /** Image URL of each slide (the cover for a video). Short-lived CDN links: use them right away. */
+  imageUrls: string[];
+}
+
+const MEDIA_FIELDS =
+  "id,media_type,media_product_type,caption,permalink,timestamp,like_count,comments_count,media_url,thumbnail_url,children{media_type,media_url,thumbnail_url}";
+
+function str(value: unknown): string | null {
+  return typeof value === "string" && value ? value : null;
+}
+
+function num(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+/** Instagram writes "+0000"; turn it into an ISO string. */
+function isoTime(value: string): string | null {
+  const time = Date.parse(value.replace(/([+-]\d{2})(\d{2})$/, "$1:$2"));
+  return Number.isNaN(time) ? null : new Date(time).toISOString();
+}
+
+function slideImage(entry: Record<string, unknown>): string | null {
+  return entry.media_type === "VIDEO" ? str(entry.thumbnail_url) : str(entry.media_url);
+}
+
+function readMedia(entry: Record<string, unknown>): RemoteMedia | null {
+  const id = str(entry.id);
+  const postedAt = str(entry.timestamp) ? isoTime(entry.timestamp as string) : null;
+  if (!id || !postedAt) return null;
+  const children =
+    isRecord(entry.children) && Array.isArray(entry.children.data) ? entry.children.data.filter(isRecord) : [];
+  const imageUrls = (children.length ? children.map(slideImage) : [slideImage(entry)]).filter(
+    (url): url is string => url !== null,
+  );
+  return {
+    id,
+    mediaType: str(entry.media_type) ?? "IMAGE",
+    productType: str(entry.media_product_type),
+    caption: str(entry.caption) ?? "",
+    permalink: str(entry.permalink),
+    postedAt,
+    likeCount: num(entry.like_count),
+    commentsCount: num(entry.comments_count),
+    imageUrls,
+  };
+}
+
+/** Every feed post and reel on the account, newest first. Stories are not listed by this endpoint. */
+export async function listAllMedia(config: InstagramConfig, maxPages = 40): Promise<RemoteMedia[]> {
+  const media: RemoteMedia[] = [];
+  let after: string | null = null;
+  for (let page = 0; page < maxPages; page += 1) {
+    const query = new URLSearchParams({ fields: MEDIA_FIELDS, limit: "50" });
+    if (after) query.set("after", after);
+    const payload = await graphFetch(config, `/${config.userId}/media?${query.toString()}`);
+    if (!isRecord(payload) || !Array.isArray(payload.data)) {
+      throw new AgentError("Instagram returned an unreadable media list.", 502);
+    }
+    for (const entry of payload.data) {
+      const item = isRecord(entry) ? readMedia(entry) : null;
+      if (item) media.push(item);
+    }
+    const paging = isRecord(payload.paging) ? payload.paging : null;
+    const cursors = paging && isRecord(paging.cursors) ? paging.cursors : null;
+    after = paging && str(paging.next) && cursors ? str(cursors.after) : null;
+    if (!after) return media;
+  }
+  return media;
 }
