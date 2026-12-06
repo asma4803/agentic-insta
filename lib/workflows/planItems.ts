@@ -4,6 +4,7 @@ import { loadInstagramPage, loadTopics } from "@/lib/library/content";
 import { normalizeHashtags } from "@/lib/posts/edits";
 import { checkCopy, writeItemCopy, type CaptionRequest } from "@/lib/planner/captions";
 import { isValidDay, isValidLocalTime, localToUtc } from "@/lib/planner/schedule";
+import { startRun } from "@/lib/runs/store";
 import { applyItemAction, getItem, getPlan, updateItem, type ItemAction } from "@/lib/planner/store";
 import { AgentError, type CallEvent } from "@/types/agent";
 import type { ItemCopy, PlanItem } from "@/types/plan";
@@ -103,6 +104,15 @@ export async function regenerateCopy(
   if (item.status === "posted" || item.status === "rejected") {
     throw new AgentError("Only a proposed or approved item can get new copy.", 409);
   }
-  const copy = await writeItemCopy(provider, captionRequest(item, note.trim().slice(0, 300) || undefined), emit);
-  return updateItem(id, { copy, imageIds: copy.slides.map((slide) => slide.imageId) });
+  const request = captionRequest(item, note.trim().slice(0, 300) || undefined);
+  const run = startRun("copy", `${item.format} · ${item.topicTitle}${request.note ? ` · "${request.note}"` : ""}`);
+  try {
+    const copy = await writeItemCopy(provider, request, run.emit(emit));
+    const updated = updateItem(id, { copy, imageIds: copy.slides.map((slide) => slide.imageId) });
+    run.finish({ status: "completed", planId: item.planId });
+    return updated;
+  } catch (error) {
+    run.finish({ status: "failed", planId: item.planId, error: error instanceof Error ? error.message : String(error) });
+    throw error;
+  }
 }

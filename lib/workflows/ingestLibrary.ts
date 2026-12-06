@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, statSync,
 import path from "path";
 import sharp from "sharp";
 
-import { AIProviderError, getAIProvider, type AIProvider } from "@/lib/ai/provider";
+import { AIProviderError, getAIProvider, trackModelCall, type AIProvider } from "@/lib/ai/provider";
 import { FILES_DIR, INBOX_DIR, loadInstagramPage, resolveImageFile } from "@/lib/library/content";
 import {
   findByHash,
@@ -20,9 +20,11 @@ import {
   normalizeForInstagram,
   sha256,
 } from "@/lib/library/imageProcessing";
+import { startRun } from "@/lib/runs/store";
 import { tagImage } from "@/lib/skills/tagImage";
 import {
   AgentError,
+  type CallEvent,
   type IngestOutcome,
   type IngestReport,
   type InstagramPage,
@@ -88,6 +90,7 @@ async function ingestOne(
   name: string,
   page: InstagramPage,
   provider: AIProvider,
+  emit: (event: CallEvent) => void,
 ): Promise<IngestOutcome> {
   if (UNSUPPORTED.test(name)) {
     moveOriginal(name, REJECTED_DIR);
@@ -130,7 +133,9 @@ async function ingestOne(
   }
 
   // Provider errors propagate: the original stays in the inbox to retry next run.
-  const tags = await tagImage(provider, normalized.bytes, page);
+  const tags = await trackModelCall({ purpose: "Tag photo", inputSummary: name, emit }, () =>
+    tagImage(provider, normalized.bytes, page),
+  );
 
   const id = uniqueImageId(name);
   const file = `${id}.jpg`;
@@ -178,10 +183,13 @@ export async function ingestLibrary(provider: AIProvider = getAIProvider()): Pro
     const page = loadInstagramPage();
     const backfilled = await backfillHashes();
     const outcomes: IngestOutcome[] = [];
+    const pending = pendingInboxFiles();
+    const run = pending.length > 0 ? startRun("ingest", `${pending.length} file${pending.length === 1 ? "" : "s"} in the inbox`) : null;
+    const emit = run ? run.emit() : () => {};
 
-    for (const name of pendingInboxFiles()) {
+    for (const name of pending) {
       try {
-        outcomes.push(await ingestOne(name, page, provider));
+        outcomes.push(await ingestOne(name, page, provider, emit));
       } catch (error) {
         if (error instanceof AIProviderError) {
           outcomes.push({ file: name, status: "failed", reason: `${error.message} It stays in the inbox.` });
@@ -201,6 +209,12 @@ export async function ingestLibrary(provider: AIProvider = getAIProvider()): Pro
 
     // New photos may already be on Instagram; the last sync's hashes say so.
     matchLibraryToInstagram();
+    const failed = outcomes.filter((outcome) => outcome.status === "failed").length;
+    run?.finish(
+      failed === 0
+        ? { status: "completed" }
+        : { status: "failed", error: `${failed} of ${outcomes.length} file${outcomes.length === 1 ? "" : "s"} could not be added.` },
+    );
     return { outcomes, backfilled };
   } finally {
     globalForIngest.__ingestRunning = false;

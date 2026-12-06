@@ -7,6 +7,7 @@ import { GenerateButton } from "@/components/GenerateButton";
 import { InstagramPanel } from "@/components/InstagramPanel";
 import { LibraryPanel } from "@/components/LibraryPanel";
 import { PlanItemCard } from "@/components/PlanItemCard";
+import { RunsPanel } from "@/components/RunsPanel";
 import { StyleSelector } from "@/components/StyleSelector";
 import type { CallEvent, CaptionStyle, PageSummary } from "@/types/agent";
 import { PLAN_FORMATS, type Plan, type PlanFormat, type PlanItem } from "@/types/plan";
@@ -251,6 +252,8 @@ export function PlannerStudio({ page, timeZone, defaultStartDate, initialLibrary
           </div>
         </details>
       ) : null}
+
+      <RunsPanel refreshKey={libraryRefresh} />
 
       {plan ? (
         <section className="mt-16 space-y-8">

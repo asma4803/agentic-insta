@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          # node:sqlite needs Node 22.5 or later.
+          node-version: 24
+          cache: npm
+      # eslint-config-next@14 declares peers that conflict with eslint@9; see the README.
+      - run: npm ci --legacy-peer-deps
+      - run: npm run typecheck
+      - run: npm test

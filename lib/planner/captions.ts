@@ -235,12 +235,15 @@ export async function writeItemCopy(
     issues = copy.issues;
   }
 
-  return (
-    best ?? {
-      caption: "",
-      hashtags: [],
-      slides: request.photos.map((photo) => ({ imageId: photo.id, text: "" })),
-      issues: ["Copy could not be written. Use Regenerate copy to try again."],
-    }
-  );
+  return best ?? emptyCopy(request.photos, "Copy could not be written. Use Regenerate copy to try again.");
+}
+
+/** Placeholder copy for an item whose copy could not be written; the issue tells the photographer why. */
+export function emptyCopy(photos: Array<{ id: string }>, issue: string): ItemCopy {
+  return {
+    caption: "",
+    hashtags: [],
+    slides: photos.map((photo) => ({ imageId: photo.id, text: "" })),
+    issues: [issue],
+  };
 }

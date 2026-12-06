@@ -242,6 +242,19 @@ export interface CallEvent {
   outputSummary?: string;
   durationMs?: number;
   usage?: TokenUsage | null;
+  /**
+   * Server-only: the full request and response, kept in the run log.
+   * The run recorder removes it before an event is streamed to the browser.
+   */
+  detail?: CallDetail;
+}
+
+export interface CallDetail {
+  request?: unknown;
+  response?: unknown;
+  error?: string;
+  /** HTTP attempts made, including retries. */
+  attempts?: number;
 }
 
 export class AgentError extends Error {

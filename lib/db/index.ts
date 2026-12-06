@@ -113,6 +113,41 @@ const MIGRATIONS: string[] = [
   -- the library's 4:5 crop no longer matches closely. Null for photos ingested before this.
   ALTER TABLE images ADD COLUMN source_phash TEXT;
   `,
+  `
+  -- One row per agent run: a plan, an ingest, or a copy rewrite.
+  CREATE TABLE agent_runs (
+    id          TEXT PRIMARY KEY,
+    kind        TEXT NOT NULL,
+    label       TEXT NOT NULL,
+    status      TEXT NOT NULL CHECK (status IN ('running', 'completed', 'failed')),
+    started_at  TEXT NOT NULL,
+    ended_at    TEXT,
+    plan_id     TEXT,
+    error       TEXT
+  );
+  CREATE INDEX agent_runs_started ON agent_runs (started_at);
+
+  -- Every model call and tool call in a run. detail holds the full request and response
+  -- (inline images replaced by their size); it is cleared after 30 days.
+  CREATE TABLE run_calls (
+    run_id             TEXT NOT NULL REFERENCES agent_runs (id) ON DELETE CASCADE,
+    call_id            TEXT NOT NULL,
+    seq                INTEGER NOT NULL,
+    purpose            TEXT NOT NULL,
+    model              TEXT NOT NULL,
+    status             TEXT NOT NULL,
+    input_summary      TEXT NOT NULL,
+    output_summary     TEXT,
+    duration_ms        INTEGER,
+    prompt_tokens      INTEGER,
+    completion_tokens  INTEGER,
+    total_tokens       INTEGER,
+    detail             TEXT,
+    started_at         TEXT NOT NULL,
+    updated_at         TEXT NOT NULL,
+    PRIMARY KEY (run_id, call_id)
+  );
+  `,
 ];
 
 const globalForDb = globalThis as typeof globalThis & { __appDb?: DatabaseSync };

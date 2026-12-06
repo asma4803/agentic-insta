@@ -566,8 +566,8 @@ export async function runPlanner(
     { role: "system", content: systemPrompt(session) },
     { role: "user", content: "Plan my posts for this window." },
   ];
-  const model = process.env.PLANNER_MODEL?.trim() || undefined;
-  let modelName = model ?? "";
+  // PLANNER_MODEL / PLANNER_BASE_URL / PLANNER_API_KEY are applied by the provider.
+  let modelName = "";
   let nudges = 0;
   let failures = 0;
 
@@ -576,7 +576,7 @@ export async function runPlanner(
     try {
       completion = await trackModelCall(
         { purpose: "Planner: decide next step", inputSummary: `Turn ${turn + 1}, ${session.items.length} item(s) planned.`, emit },
-        () => provider.chatWithTools({ messages, tools: TOOLS, model }),
+        () => provider.chatWithTools({ messages, tools: TOOLS }),
       );
     } catch (error) {
       // A missing key will not fix itself; a flaky turn usually does.

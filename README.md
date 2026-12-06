@@ -23,13 +23,25 @@ OPENAI_MODEL=gpt-4o-mini
 OPENAI_BASE_URL=https://api.openai.com/v1
 ```
 
-Optional per-job models, when one model should not do everything:
+Optional per-job settings, when one model should not do everything. Each job can use another model, and even another OpenAI-compatible service:
 
 ```
-VISION_MODEL=   # describing photos at ingest
-TEXT_MODEL=     # captions and JSON repair
-PLANNER_MODEL=  # the planning agent (needs tool calling; a stronger model plans better)
+VISION_MODEL=      # describing photos at ingest
+TEXT_MODEL=        # captions and JSON repair
+PLANNER_MODEL=     # the planning agent (needs tool calling; a stronger model plans better)
+
+# Optional: send a job to a different service. Set all three together.
+PLANNER_BASE_URL=
+PLANNER_API_KEY=
+PLANNER_AUTH_SCHEME=   # "basic" for an endpoint behind a proxy that wants HTTP Basic auth (key = base64 of user:password); default "bearer"
+PLANNER_TIMEOUT_MS=    # per request; default 120000 for the planner, 45000 for the other jobs
+# TEXT_* and VISION_* take the same settings. PLANNER_MODEL_BASE_URL, PLANNER_MODEL_API_KEY and
+# PLANNER_MODEL_AUTH_SCHEME are accepted as longer spellings.
 ```
+
+Each setting falls back on its own: `PLANNER_*` to `TEXT_*`, then to the provider default above. A small model is fine for tagging photos; the planner is where a larger tool-calling model pays off, and it makes only 15 to 25 calls per plan.
+
+Rate limits (429), timeouts, network errors and 5xx responses are retried up to 3 times with backoff, following `Retry-After` when the service sends it.
 
 Set **`NVIDIA_API_KEY`** or **`OPENAI_API_KEY`** (at least one). If both are set, **NVIDIA wins**. Model and base URL vars are optional. Use a **vision-capable** model (this app uploads a photo). `nvidia/nemotron-3.5-bolt-e4b` works on the public NIM endpoint. `meta/llama-3.2-11b-vision-instruct` is still listed, but calls to it often return 404 because that hosted model is not deployed for the key.
 
@@ -106,6 +118,23 @@ A new plan replaces the current plan's proposed items. Approved and posted items
 The plan's summary counts are written by code. The planner's own explanation is shown under it.
 
 Posting times always come from `postingWindows` in `content/page/instagram.json`. Once Instagram is synced, every slot is labelled with your own history for its time of day and weekday, and the planner picks between slots using those numbers. Without a sync it has only the general windows. Either way, confidence is capped at "medium" until reach and saves are available. The plan's data notes say which case applies.
+
+## Run history
+
+Every plan, ingest and **Regenerate copy** is saved as a run in `data/app.db`, with each model call and tool step in it: purpose, model, status, duration, tokens, retries, and the full request and response (inline photos are replaced by their size). Open **Run history** at the bottom of the page and click a run to see its calls. Request and response bodies are cleared after 30 days; the summaries stay. `GET /api/runs` and `GET /api/runs/{id}` return the same data as JSON.
+
+If one caption cannot be written during a plan, the plan is still saved: that item shows "Copy could not be written" and **Regenerate copy** fixes it.
+
+## Tests
+
+```bash
+npm test          # Vitest: planner rules, provider retries, schedule and time zones, copy checks, run log
+npm run typecheck
+```
+
+The tests use a scripted fake provider and a temporary database, so they make no network calls and never touch `data/app.db`. CI (`.github/workflows/ci.yml`) runs both on every pull request.
+
+`npm install` currently needs `--legacy-peer-deps`, because `eslint-config-next@14` declares peers that conflict with `eslint@9`. For the same reason `npm run lint` does not run under Next 16 yet; upgrading `eslint-config-next` to the Next 16 version fixes both.
 
 ## Instagram page review
 

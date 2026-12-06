@@ -1,8 +1,8 @@
-import { getAIProvider, type AIProvider } from "@/lib/ai/provider";
+import { AIProviderError, getAIProvider, type AIProvider } from "@/lib/ai/provider";
 import { getDb, transaction } from "@/lib/db";
 import { loadImages, loadInstagramPage, loadTopics } from "@/lib/library/content";
-import { runPlanner } from "@/lib/planner/agent";
-import { writeItemCopy } from "@/lib/planner/captions";
+import { runPlanner, type PlannedItem } from "@/lib/planner/agent";
+import { emptyCopy, writeItemCopy } from "@/lib/planner/captions";
 import { buildPageProfile } from "@/lib/planner/pageProfile";
 import { addDays, isValidDay, localDay } from "@/lib/planner/schedule";
 import {
@@ -12,7 +12,8 @@ import {
   savePlan,
   type NewPlanItem,
 } from "@/lib/planner/store";
-import { AgentError, CAPTION_STYLES, type CallEvent, type CaptionStyle } from "@/types/agent";
+import { startRun } from "@/lib/runs/store";
+import { AgentError, CAPTION_STYLES, type CallEvent, type CaptionStyle, type ImageRecord, type InstagramPage } from "@/types/agent";
 import { FEED_FORMATS, PLAN_FORMATS, type Plan, type PlanFormat, type PlanSettings } from "@/types/plan";
 
 export function validatePlanSettings(raw: unknown, timeZone: string): PlanSettings {
@@ -88,9 +89,62 @@ function replaceableOwners(): Set<string> {
   return new Set(rows.map((row) => itemLockOwner(row.id)));
 }
 
+/**
+ * Write copy for each planned item, in plan order so each caption can avoid the earlier ones.
+ * One failed item never loses the plan: it is saved with an issue that says to regenerate.
+ * A missing API key is the exception, since every item would fail the same way.
+ */
+export async function writeCopyForItems(
+  provider: AIProvider,
+  planned: PlannedItem[],
+  context: { page: InstagramPage; settings: PlanSettings; photosById: Map<string, ImageRecord> },
+  emit: (event: CallEvent) => void,
+): Promise<NewPlanItem[]> {
+  const { page, settings, photosById } = context;
+  const items: NewPlanItem[] = [];
+  for (const item of planned) {
+    const photos = item.photoIds.map((id) => photosById.get(id)!);
+    let copy;
+    try {
+      copy = await writeItemCopy(
+        provider,
+        {
+          page,
+          format: item.format,
+          topic: item.topic,
+          mood: item.mood,
+          style: settings.style,
+          photos,
+          note: settings.note,
+          otherCaptions: items.map((done) => done.copy.caption).filter(Boolean),
+        },
+        emit,
+      );
+    } catch (error) {
+      if (error instanceof AIProviderError && error.kind === "missing_key") throw error;
+      if (!(error instanceof AIProviderError)) console.error("[plan] Copy failed for an item:", error);
+      const reason = error instanceof AIProviderError ? error.message : "An unexpected error occurred.";
+      copy = emptyCopy(photos, `Copy could not be written: ${reason} Use Regenerate copy to try again.`);
+    }
+    items.push({
+      scheduledAt: item.slot.at,
+      format: item.format,
+      topicId: item.topic.id,
+      topicTitle: item.topic.title,
+      mood: item.mood,
+      // The copy step may have put the photos in a better sequence.
+      imageIds: copy.slides.map((slide) => slide.imageId),
+      reasoning: item.reasoning,
+      confidence: item.confidence,
+      copy,
+    });
+  }
+  return items;
+}
+
 export async function createPlan(
   rawSettings: unknown,
-  emit: (event: CallEvent) => void,
+  forward: (event: CallEvent) => void,
   provider: AIProvider = getAIProvider(),
 ): Promise<Plan> {
   const page = loadInstagramPage();
@@ -108,55 +162,43 @@ export async function createPlan(
     throw new AgentError("There are no unused photos to plan with. Ingest new photos first.", 409);
   }
 
-  const profile = buildPageProfile(page, topics);
-  const result = await runPlanner(
-    { page, profile, settings, topics, photos, approved: listApprovedItems() },
-    provider,
-    emit,
+  const run = startRun(
+    "plan",
+    `${settings.weeks} week${settings.weeks === 1 ? "" : "s"} from ${settings.startDate}, ${settings.postsPerWeek} per week, ${settings.style}`,
   );
-
-  const byId = new Map(photos.map((photo) => [photo.id, photo]));
-  const items: NewPlanItem[] = [];
-  for (const item of result.items) {
-    const copy = await writeItemCopy(
+  const emit = run.emit(forward);
+  try {
+    const profile = buildPageProfile(page, topics);
+    const result = await runPlanner(
+      { page, profile, settings, topics, photos, approved: listApprovedItems() },
       provider,
-      {
-        page,
-        format: item.format,
-        topic: item.topic,
-        mood: item.mood,
-        style: settings.style,
-        photos: item.photoIds.map((id) => byId.get(id)!),
-        note: settings.note,
-        otherCaptions: items.map((done) => done.copy.caption).filter(Boolean),
-      },
       emit,
     );
-    items.push({
-      scheduledAt: item.slot.at,
-      format: item.format,
-      topicId: item.topic.id,
-      topicTitle: item.topic.title,
-      mood: item.mood,
-      // The copy step may have put the photos in a better sequence.
-      imageIds: copy.slides.map((slide) => slide.imageId),
-      reasoning: item.reasoning,
-      confidence: item.confidence,
-      copy,
-    });
-  }
 
-  // Replace the previous proposals and save the new plan in one step.
-  return transaction(getDb(), () => {
-    retireProposedItems();
-    return savePlan({
-      settings,
-      timezone: page.timezone,
-      summary: factualSummary(result.items, photos.length, settings) + (result.summary ? `\n\nPlanner's note: ${result.summary}` : ""),
-      dataNotes: profile.dataNotes,
-      model: result.model,
-      trace: result.trace,
-      items,
+    const items = await writeCopyForItems(
+      provider,
+      result.items,
+      { page, settings, photosById: new Map(photos.map((photo) => [photo.id, photo])) },
+      emit,
+    );
+
+    // Replace the previous proposals and save the new plan in one step.
+    const plan = transaction(getDb(), () => {
+      retireProposedItems();
+      return savePlan({
+        settings,
+        timezone: page.timezone,
+        summary: factualSummary(result.items, photos.length, settings) + (result.summary ? `\n\nPlanner's note: ${result.summary}` : ""),
+        dataNotes: profile.dataNotes,
+        model: result.model,
+        trace: result.trace,
+        items,
+      });
     });
-  });
+    run.finish({ status: "completed", planId: plan.id });
+    return plan;
+  } catch (error) {
+    run.finish({ status: "failed", error: error instanceof Error ? error.message : String(error) });
+    throw error;
+  }
 }
