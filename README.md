@@ -112,18 +112,23 @@ The planner doesn't publish. The publishing code below (`/api/posts/*`, `lib/ins
 
 ### Connect the Instagram account
 
-Publishing uses the [Instagram API with Instagram Login](https://developers.facebook.com/docs/instagram-platform/content-publishing/). This app keeps one account in environment variables. There is no Facebook Page requirement for that login type.
+The app keeps one account in environment variables and calls the **Facebook Graph API** (`graph.facebook.com`) with the Instagram professional account id. No Facebook Page is required.
 
-- Switch the Instagram account to **Business** or **Creator**. Personal accounts cannot publish.
-- Create a Meta app of type **Business** and add the Instagram product.
-- For an account you own, Standard Access is enough. In the app dashboard open **Instagram → API setup with Instagram login → Generate token**. That token lasts about 60 days. This app does not refresh it.
-- Grant `instagram_business_basic` and `instagram_business_content_publish`.
-- Put the professional account id in `IG_USER_ID` and the token in `IG_ACCESS_TOKEN`.
-- Advanced Access and App Review are only required to publish for accounts you do not manage.
+1. Switch the Instagram account to **Creator** or **Business** and make it public.
+2. Create a Meta app of type **Business** with the use case **Manage messaging & content on Instagram**. Leave the app in development mode. App Review is only needed for accounts you don't manage.
+3. In **App roles → Roles → Instagram Testers**, add the account by its **Instagram username** (not a Facebook profile). Accept the invite on instagram.com under **Settings → Apps and websites → Tester invites**.
+4. In **Use cases → Manage messaging & content on Instagram → Customize → Permissions and features**, grant:
+   - `instagram_basic`, to read the profile and posts;
+   - `instagram_manage_insights`, for reach, saves and follower activity;
+   - `instagram_content_publish`, only for publishing.
 
-`PUBLIC_BASE_URL` must be a public `https` origin that serves this app, because Instagram downloads each image from `{PUBLIC_BASE_URL}/api/library/images/{id}`. Localhost is rejected. For local development, point the variable at an https tunnel that forwards to the dev server.
+   The planner doesn't need the messaging or comments permissions.
+5. In **API setup with Unified login → Generate access tokens**, click **Add account**, then **Generate token**. The token starts with `EAA`. It works with `graph.facebook.com`, and `graph.instagram.com` rejects it.
+6. Put the token in `IG_ACCESS_TOKEN` and the account id shown next to the account (it starts with `1784…`) in `IG_USER_ID`. Both go in `.env.local`, which git ignores. Never commit the token or share it.
 
-If those values are missing, approval still works and Publish explains what to set.
+The token from that page is a system-user token that does not expire. To check its validity and permissions, `META_APP_ID` and `META_APP_SECRET` (both in `.env.local`) can be used with Meta's `debug_token` endpoint. If you change the app's permissions, generate the token again.
+
+Reading the account needs only `IG_USER_ID` and `IG_ACCESS_TOKEN`. Publishing also needs `PUBLIC_BASE_URL`: a public `https` origin serving this app, because Instagram downloads each image from `{PUBLIC_BASE_URL}/api/library/images/{id}`. Localhost is rejected, so for local development use an https tunnel that forwards to the server. `/api/instagram/status` reports what is ready and what is missing.
 
 ### Limits
 

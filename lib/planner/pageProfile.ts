@@ -55,11 +55,11 @@ export function buildPageProfile(page: InstagramPage, topics: Topic[], now = new
     : null;
 
   const dataNotes: string[] = [];
-  if (!readInstagramConnection().connection.ready) {
-    dataNotes.push(
-      "Instagram is not connected, so there is no engagement data (reach, saves, follower activity). Timing uses general posting windows, not your audience's.",
-    );
-  }
+  dataNotes.push(
+    readInstagramConnection().connection.ready
+      ? "Instagram is connected, but the planner does not read your posts or engagement yet, so timing uses general posting windows, not your audience's."
+      : "Instagram is not connected, so there is no engagement data (reach, saves, follower activity). Timing uses general posting windows, not your audience's.",
+  );
   dataNotes.push(
     posted.length === 0
       ? "No posts have been marked as posted yet, so there is no posting history to balance against."

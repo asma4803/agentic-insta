@@ -1,7 +1,13 @@
 import { statSync } from "fs";
 
 import { readContainer, createMedia, publishContainer, readPermalink, readPublishingQuota } from "@/lib/instagram/client";
-import { imagePublicUrl, requireInstagramConfig, type InstagramConfig } from "@/lib/instagram/config";
+import {
+  imagePublicUrl,
+  requireInstagramConfig,
+  requirePublishConfig,
+  type InstagramConfig,
+  type PublishConfig,
+} from "@/lib/instagram/config";
 import { getImageFile } from "@/lib/library/content";
 import { assertPublishableCaption } from "@/lib/posts/edits";
 import { AgentError, type InstagramQuota, type PostDraft } from "@/types/agent";
@@ -58,7 +64,7 @@ async function waitUntilFinished(config: InstagramConfig, containerId: string) {
 }
 
 async function publishSingle(
-  config: InstagramConfig,
+  config: PublishConfig,
   draft: PostDraft,
   caption: string,
 ): Promise<string> {
@@ -77,7 +83,7 @@ async function publishSingle(
 }
 
 async function publishCarousel(
-  config: InstagramConfig,
+  config: PublishConfig,
   draft: PostDraft,
   caption: string,
 ): Promise<string> {
@@ -140,7 +146,7 @@ export async function assertWithinQuota(config: InstagramConfig) {
 }
 
 export async function preparePublish(draft: PostDraft): Promise<void> {
-  const config = requireInstagramConfig();
+  const config = requirePublishConfig();
   assertImages(draft);
   assertPublishableCaption(draft.caption, draft.hashtags);
   await assertWithinQuota(config);
@@ -150,7 +156,7 @@ export async function publishApprovedDraft(draft: PostDraft): Promise<{
   instagramMediaId: string;
   permalink?: string;
 }> {
-  const config = requireInstagramConfig();
+  const config = requirePublishConfig();
   const caption = assertPublishableCaption(draft.caption, draft.hashtags);
 
   const instagramMediaId =

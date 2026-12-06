@@ -146,8 +146,12 @@ export interface InstagramQuota {
 }
 
 export interface InstagramConnection {
+  /** The account can be read: IG_USER_ID and IG_ACCESS_TOKEN are set. */
   ready: boolean;
   missing: string[];
+  /** Publishing is also possible: PUBLIC_BASE_URL is a public https origin. */
+  publishReady: boolean;
+  publishMissing: string[];
   quota: InstagramQuota | null;
   quotaError?: string;
 }
