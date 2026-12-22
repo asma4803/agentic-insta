@@ -1,9 +1,11 @@
 import { AIProviderError, getAIProvider, type AIProvider } from "@/lib/ai/provider";
 import { getDb, transaction } from "@/lib/db";
-import { loadImages, loadInstagramPage, loadTopics } from "@/lib/library/content";
+import { loadImages, loadInstagramPage } from "@/lib/library/content";
 import { runPlanner, type PlannedItem } from "@/lib/planner/agent";
 import { emptyCopy, writeItemCopy } from "@/lib/planner/captions";
 import { buildPageProfile } from "@/lib/planner/pageProfile";
+import { allTopicIds, loadPlanningTopics, saveProposedTopics } from "@/lib/planner/topics";
+import { voiceExamples } from "@/lib/planner/voice";
 import { addDays, isValidDay, localDay } from "@/lib/planner/schedule";
 import {
   itemLockOwner,
@@ -97,7 +99,7 @@ function replaceableOwners(): Set<string> {
 export async function writeCopyForItems(
   provider: AIProvider,
   planned: PlannedItem[],
-  context: { page: InstagramPage; settings: PlanSettings; photosById: Map<string, ImageRecord> },
+  context: { page: InstagramPage; settings: PlanSettings; photosById: Map<string, ImageRecord>; voiceExamples?: string[] },
   emit: (event: CallEvent) => void,
 ): Promise<NewPlanItem[]> {
   const { page, settings, photosById } = context;
@@ -117,6 +119,7 @@ export async function writeCopyForItems(
           photos,
           note: settings.note,
           otherCaptions: items.map((done) => done.copy.caption).filter(Boolean),
+          voiceExamples: context.voiceExamples,
         },
         emit,
       );
@@ -149,7 +152,7 @@ export async function createPlan(
 ): Promise<Plan> {
   const page = loadInstagramPage();
   const settings = validatePlanSettings(rawSettings, page.timezone);
-  const topics = loadTopics();
+  const topics = loadPlanningTopics();
   const replaceable = replaceableOwners();
   const photos = loadImages().filter(
     (image) =>
@@ -170,7 +173,7 @@ export async function createPlan(
   try {
     const profile = buildPageProfile(page, topics);
     const result = await runPlanner(
-      { page, profile, settings, topics, photos, approved: listApprovedItems() },
+      { page, profile, settings, topics, photos, approved: listApprovedItems(), takenTopicIds: allTopicIds() },
       provider,
       emit,
     );
@@ -178,14 +181,14 @@ export async function createPlan(
     const items = await writeCopyForItems(
       provider,
       result.items,
-      { page, settings, photosById: new Map(photos.map((photo) => [photo.id, photo])) },
+      { page, settings, photosById: new Map(photos.map((photo) => [photo.id, photo])), voiceExamples: voiceExamples() },
       emit,
     );
 
     // Replace the previous proposals and save the new plan in one step.
     const plan = transaction(getDb(), () => {
       retireProposedItems();
-      return savePlan({
+      const saved = savePlan({
         settings,
         timezone: page.timezone,
         summary: factualSummary(result.items, photos.length, settings) + (result.summary ? `\n\nPlanner's note: ${result.summary}` : ""),
@@ -194,6 +197,8 @@ export async function createPlan(
         trace: result.trace,
         items,
       });
+      saveProposedTopics(saved.id, result.proposedTopics);
+      return saved;
     });
     run.finish({ status: "completed", planId: plan.id });
     return plan;

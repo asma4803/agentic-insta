@@ -27,19 +27,20 @@ Optional per-job settings, when one model should not do everything. Each job can
 
 ```
 VISION_MODEL=      # describing photos at ingest
-TEXT_MODEL=        # captions and JSON repair
+TEXT_MODEL=        # JSON repair and other short text jobs
 PLANNER_MODEL=     # the planning agent (needs tool calling; a stronger model plans better)
+CAPTION_MODEL=     # writing copy; gets the post's photos, so a model that reads images writes better captions
 
 # Optional: send a job to a different service. Set all three together.
 PLANNER_BASE_URL=
 PLANNER_API_KEY=
 PLANNER_AUTH_SCHEME=   # "basic" for an endpoint behind a proxy that wants HTTP Basic auth (key = base64 of user:password); default "bearer"
-PLANNER_TIMEOUT_MS=    # per request; default 120000 for the planner, 45000 for the other jobs
-# TEXT_* and VISION_* take the same settings. PLANNER_MODEL_BASE_URL, PLANNER_MODEL_API_KEY and
+PLANNER_TIMEOUT_MS=    # per request; default 120000 for the planner, 90000 for captions, 45000 for the other jobs
+# TEXT_*, VISION_* and CAPTION_* take the same settings. PLANNER_MODEL_BASE_URL, PLANNER_MODEL_API_KEY and
 # PLANNER_MODEL_AUTH_SCHEME are accepted as longer spellings.
 ```
 
-Each setting falls back on its own: `PLANNER_*` to `TEXT_*`, then to the provider default above. A small model is fine for tagging photos; the planner is where a larger tool-calling model pays off, and it makes only 15 to 25 calls per plan.
+Each setting falls back on its own: `PLANNER_*` to `TEXT_*`, `CAPTION_*` to `PLANNER_*` then `TEXT_*`, then to the provider default above. A small model is fine for tagging photos; the planner is where a larger tool-calling model pays off, and it makes only 15 to 25 calls per plan.
 
 Rate limits (429), timeouts, network errors and 5xx responses are retried up to 3 times with backoff, following `Retry-After` when the service sends it.
 
@@ -70,9 +71,13 @@ Open [http://localhost:3000](http://localhost:3000).
 2. Click **Ingest new photos**. For each photo the app:
    - skips it if the same photo is already in the library, either an identical file or a resized or recompressed copy (perceptual hash);
    - applies the EXIF rotation, crops it to Instagram's 4:5 to 1.91:1 range (keeping the most interesting area), caps the width at 1440px, and saves it as a JPEG with metadata, including GPS, removed;
-   - asks the vision model for a description, subjects, moods, and one or two of the page's themes;
-   - saves the result in `content/library/images/files/` and marks it **unused**.
+   - reads the capture time from EXIF (or from a file name such as `20261016-093948.jpg`);
+   - asks the vision model for a description, subjects, moods, free tags (subject, setting, light, colour), a 1–10 **strength** (how well the photo stands alone as a post), and up to two of the page's themes. Themes are soft labels: a photo that fits none gets none;
+   - saves the result in `content/library/images/files/` and marks it **unused**;
+   - regroups the library into **series**: photos taken up to 15 minutes apart (or near-identical, when there is no time) belong together, so the planner can treat them as one shoot.
 3. Originals are never deleted. Each one moves to `content/inbox/processed/`, `duplicates/`, or `rejected/`. If an AI call fails, the photo stays in the inbox, so the next ingest tries it again.
+
+Photos ingested before tags and series existed have none. Click **Retag library** to fill them in; it works in time-boxed batches and keeps going until every photo is tagged, then rebuilds the series. It reads capture times from the originals in `content/inbox/processed/` where it can.
 
 Each photo has one status: **unused**, **in a draft** (locked by that draft), **posted**, or **rejected**. The agent only picks unused photos, and a photo cannot be in two drafts. **Discard** (or **Draft again** on an unapproved draft) releases the draft's photos, and publishing marks them as posted.
 
@@ -95,12 +100,14 @@ avoid: [naming a neighborhood]
 A quiet stretch of street: wet pavement, dusk light, or a narrow lane with lamps.
 ```
 
-`theme` must be one of the `themes` in `content/page/instagram.json`. Moods are inspirational, funny, reflective, motivational, or casual. The id defaults to the file name, and the title defaults to the `#` heading.
+`theme` should be one of the `themes` in `content/page/instagram.json`. Moods are inspirational, funny, reflective, motivational, or casual. The id defaults to the file name, and the title defaults to the `#` heading.
+
+The planner can also **propose a topic** when your note or the photos point to something your topics don't cover (for example "these are the Harsinghar flowers outside my house"). A proposed topic is used only in the plan that made it, and is shown above the plan with the planner's reason. **Keep** it to offer it to every later plan, or **Discard** it.
 
 ## Planning
 
 1. Choose the start date, the number of weeks (1 to 4), feed posts per week, the formats the planner may use, and a caption style. Optionally add a note, such as "keep the friendship photo for the weekend".
-2. **Make a plan.** The planning agent calls tools to read the page profile, the free posting slots, your topics, and your unused photos. It then places each post and submits the plan.
+2. **Make a plan.** The planning agent starts with a briefing: the page profile, the free posting slots, your topics, and your unused photos grouped by series with their tags and strength. It can call tools for detail (for example, photos with a tag or from one series), propose a topic, place each post, and submit the plan.
    - It can only use your photos and topics. It has no tool that publishes anything.
    - Code enforces these rules, whatever the model says:
      - no photo is used twice;
@@ -108,9 +115,9 @@ A quiet stretch of street: wet pavement, dusk light, or a narrow lane with lamps
      - one feed post per day, and at most the weekly number per 7-day week;
      - no feed posts on back-to-back days while that week still has a free day that isn't next to one;
      - photo counts per format (single 1, carousel 2 to 10, story 1 to 3, reel 3 to 10);
-     - every photo matches its topic's theme.
+     - a photo whose themes differ from its topic's is allowed, but noted in the result so the planner can reconsider.
    - Before accepting the plan, the check flags shortfalls and the same theme back to back. The agent must fix them or explain why it kept them.
-3. Copy is written for each item to suit its format: a caption, hashtags and alt text for feed posts; overlay lines for stories; and a caption, on-screen hook and slideshow notes for reels. Captions in the same plan are checked so that none repeat each other.
+3. Copy is written for each item, with its photos attached (up to 4, downscaled) so the caption describes what is in them, and with up to six of your best-performing past captions as examples of your voice. Copy uses the `CAPTION_*` model settings (falling back to the planner's). If the model cannot take images, copy falls back to the photo descriptions. Copy suits the format: a caption, hashtags and alt text for feed posts; overlay lines for stories; and a caption, on-screen hook and slideshow notes for reels. Captions in the same plan are checked so that none repeat each other.
 4. Review each item. You can approve it, reject it (its photos go back to the library), edit the caption, alt text, hashtags or time, regenerate the copy with a note, or **mark it as posted** after you post it yourself. Posted items become the history the next plan balances against.
 
 A new plan replaces the current plan's proposed items. Approved and posted items are kept.

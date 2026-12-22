@@ -1,4 +1,8 @@
-import { trackModelCall, type AIProvider } from "@/lib/ai/provider";
+import { existsSync, readFileSync } from "fs";
+import sharp from "sharp";
+
+import { AIProviderError, trackModelCall, type AIProvider } from "@/lib/ai/provider";
+import { resolveImageFile } from "@/lib/library/content";
 import { parseJsonObject } from "@/lib/validation";
 import type { CallEvent, CaptionStyle, ImageRecord, InstagramPage, Mood, Topic } from "@/types/agent";
 import type { ItemCopy, PlanFormat, SlideCopy } from "@/types/plan";
@@ -45,6 +49,30 @@ export interface CaptionRequest {
   note?: string;
   /** Captions of other posts in the same plan: the new one must not repeat them. */
   otherCaptions?: string[];
+  /** Captions the photographer wrote that did well, to match the page's voice. */
+  voiceExamples?: string[];
+}
+
+/** At most this many photos are shown to the caption model; the rest are described in text. */
+const MAX_CAPTION_IMAGES = 4;
+
+/** Set when the caption model refused images once, so later items do not try again. */
+let imagesUnsupported = false;
+
+/** Small JPEG data URLs of the first photos, for the caption model to look at. Missing files are skipped. */
+export async function photoDataUrls(photos: ImageRecord[]): Promise<string[]> {
+  const urls: string[] = [];
+  for (const photo of photos.slice(0, MAX_CAPTION_IMAGES)) {
+    try {
+      const file = resolveImageFile(photo);
+      if (!existsSync(file)) continue;
+      const bytes = await sharp(readFileSync(file)).resize(512, 512, { fit: "inside" }).jpeg({ quality: 80 }).toBuffer();
+      urls.push(`data:image/jpeg;base64,${bytes.toString("base64")}`);
+    } catch {
+      // An unreadable file is described in text instead.
+    }
+  }
+  return urls;
 }
 
 /** Drop banned tags, dedupe, always include the page's own tags, cap at 6. */
@@ -79,7 +107,7 @@ function wordCount(text: string): number {
   return text.trim().split(/\s+/).filter(Boolean).length;
 }
 
-function buildPrompt(request: CaptionRequest, previousIssues: string[]): string {
+function buildPrompt(request: CaptionRequest, previousIssues: string[], imageCount = 0): string {
   const { page, topic } = request;
   const shape = {
     caption: request.format === "story" ? "" : "string",
@@ -98,11 +126,17 @@ function buildPrompt(request: CaptionRequest, previousIssues: string[]): string 
       : "",
     `Never: ${[...page.avoid, ...topic.avoid].join("; ")}.`,
     FORMAT_GUIDE[request.format],
-    "Use only details in the photo descriptions and the topic. Do not invent a place, person, brand, or event.",
+    imageCount > 0
+      ? `${imageCount === request.photos.length ? "The photos are" : `The first ${imageCount} photos are`} attached, in the order listed below. Look at them: write about what is actually in the frame. Never mention, or add an emoji for, anything that is not visible (no coffee cup unless there is one).`
+      : "Use only details in the photo descriptions and the topic.",
+    "Do not invent a place, person, brand, or event.",
     "No hashtags inside caption or slide text. At most 3 emojis. Avoid clichés such as: " +
       BANNED_PHRASES.slice(0, 5).map((phrase) => `"${phrase}"`).join(", ") + ".",
     request.format === "story" ? "" : "Return 3 to 6 hashtags, specific to the photo and topic.",
     request.note ? `Request from the photographer: ${request.note}` : "",
+    request.voiceExamples?.length
+      ? `Captions the photographer wrote that readers liked. Match their voice, length, and rhythm; never copy them:\n${request.voiceExamples.map((example) => `- ${example}`).join("\n")}`
+      : "",
     "",
     "Photos:",
     JSON.stringify(
@@ -198,7 +232,8 @@ export function checkCopy(copy: ItemCopy, request: CaptionRequest): string[] {
   if (request.format === "reel" && (!copy.hook || wordCount(copy.hook) > 8 || !copy.reelNotes)) {
     issues.push("A reel needs a hook of at most 8 words and slideshow notes.");
   }
-  if (request.format !== "story" && copy.slides.some((slide) => !slide.text)) {
+  // Reel slide text is optional on-screen text, so only singles and carousels need it.
+  if ((request.format === "single" || request.format === "carousel") && copy.slides.some((slide) => !slide.text)) {
     issues.push("Every photo needs alt text.");
   }
   return issues;
@@ -212,16 +247,36 @@ export async function writeItemCopy(
 ): Promise<ItemCopy> {
   let best: ItemCopy | null = null;
   let issues: string[] = [];
+  let images = imagesUnsupported ? [] : await photoDataUrls(request.photos);
 
   for (let attempt = 0; attempt < 3; attempt += 1) {
-    const completion = await trackModelCall(
-      {
-        purpose: attempt === 0 ? `Write ${request.format} copy` : `Revise ${request.format} copy`,
-        inputSummary: `${request.topic.title}, ${request.mood}, ${request.style}, ${request.photos.map((p) => p.id).join(", ")}`,
-        emit,
-      },
-      () => provider.generateText({ prompt: buildPrompt(request, issues), json: true }),
-    );
+    const call = () =>
+      trackModelCall(
+        {
+          purpose: attempt === 0 ? `Write ${request.format} copy` : `Revise ${request.format} copy`,
+          inputSummary: `${request.topic.title}, ${request.mood}, ${request.style}, ${request.photos.map((p) => p.id).join(", ")}${images.length ? `, ${images.length} image(s) attached` : ""}`,
+          emit,
+        },
+        () =>
+          provider.generateText({
+            prompt: buildPrompt(request, issues, images.length),
+            json: true,
+            images,
+            job: "caption",
+          }),
+      );
+    let completion;
+    try {
+      completion = await call();
+    } catch (error) {
+      // A model that does not take images answers 400-class errors: fall back to descriptions.
+      const refusedImages =
+        images.length > 0 && error instanceof AIProviderError && [400, 413, 415, 422].includes(error.status ?? 0);
+      if (!refusedImages) throw error;
+      imagesUnsupported = true;
+      images = [];
+      completion = await call();
+    }
     let copy: ItemCopy;
     try {
       copy = readCopy(parseJsonObject(completion.content), request);

@@ -8,7 +8,7 @@ import type { CallDetail, CallEvent, CallStatus } from "@/types/agent";
  * Recording never breaks a run: a database error here is logged and the run carries on.
  */
 
-export type RunKind = "plan" | "ingest" | "copy";
+export type RunKind = "plan" | "ingest" | "retag" | "copy";
 export type RunStatus = "running" | "completed" | "failed";
 
 export interface RunSummary {

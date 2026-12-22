@@ -32,6 +32,10 @@ export function photo(id: string, theme: string): ImageRecord {
     moods: ["reflective", "casual"],
     subjects: ["window"],
     status: "available",
+    tags: ["window", "soft light"],
+    strength: 6,
+    capturedAt: null,
+    seriesId: null,
   };
 }
 
@@ -53,12 +57,14 @@ export function scriptedProvider(script: { turns?: Step[]; texts?: Array<string 
   const turns = [...(script.turns ?? [])];
   const texts = [...(script.texts ?? [])];
   const seen: ChatMessage[][] = [];
+  const textInputs: Array<Parameters<AIProvider["generateText"]>[0]> = [];
   let toolSeq = 0;
   const provider: AIProvider = {
     async analyzeImage() {
       throw new Error("not scripted");
     },
-    async generateText() {
+    async generateText(input) {
+      textInputs.push(input);
       const next = texts.shift();
       if (next === undefined) throw new Error("text script exhausted");
       if (next instanceof Error) throw next;
@@ -75,7 +81,7 @@ export function scriptedProvider(script: { turns?: Step[]; texts?: Array<string 
       );
     },
   };
-  return { provider, seen };
+  return { provider, seen, textInputs };
 }
 
 /** The text of every tool result the planner sent back to the model, in order. */

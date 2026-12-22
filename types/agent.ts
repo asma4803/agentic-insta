@@ -47,6 +47,12 @@ export interface Topic {
   moods: Mood[];
   hooks: string[];
   avoid: string[];
+  /** "file" for content/library/topics; "agent" for one the planner proposed. */
+  source?: "file" | "agent";
+  /** Agent topics only: draft (this plan), kept (every plan), or discarded. */
+  status?: "draft" | "kept" | "discarded";
+  /** Agent topics only: why the planner proposed it. */
+  reason?: string;
 }
 
 /**
@@ -70,11 +76,23 @@ export interface ImageRecord {
   lockedBy?: string;
   /** Instagram post this photo was found in by the sync. */
   instagramMediaId?: string;
+  /** Free tags from the vision model: subject, setting, light, colour. */
+  tags: string[];
+  /** 1-10: how well the photo stands alone as a feed post; null until tagged. */
+  strength: number | null;
+  /** Local capture time "YYYY-MM-DDTHH:MM:SS" from EXIF or the file name; null if unknown. */
+  capturedAt: string | null;
+  /** Photos taken minutes apart share a series; null for a photo on its own. */
+  seriesId: string | null;
 }
 
 export interface LibraryStats {
   images: Record<ImageStatus, number>;
   inboxPending: number;
+  /** Photos not yet tagged with tags and strength; "Retag library" fills them in. */
+  untagged: number;
+  /** Groups of photos taken minutes apart. */
+  series: number;
 }
 
 export type IngestOutcome =

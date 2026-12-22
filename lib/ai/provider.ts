@@ -52,7 +52,8 @@ export interface AIProvider {
     prompt: string;
     jsonSchemaHint?: string;
   }): Promise<ModelCompletion>;
-  generateText(input: { prompt: string; json?: boolean }): Promise<ModelCompletion>;
+  /** A text answer. With images (data URLs) the model sees them too, so the job's model must accept images. */
+  generateText(input: { prompt: string; json?: boolean; images?: string[]; job?: "text" | "caption" }): Promise<ModelCompletion>;
   /** One turn of a tool-using conversation. The caller runs the tools and loops. */
   chatWithTools(input: {
     messages: ChatMessage[];
@@ -69,12 +70,17 @@ type ProviderKind = "nvidia" | "openai";
  * Each setting (MODEL, BASE_URL, API_KEY) falls back on its own: PLANNER_* to TEXT_*, then to
  * the provider default. Set a job's three variables together when it uses another service.
  */
-export type ModelJob = "vision" | "text" | "planner";
+export type ModelJob = "vision" | "text" | "planner" | "caption";
 
+/**
+ * Captions default to the planner's model: it is the strong one, and captions now come with
+ * the photos attached, so the model must accept images. Set CAPTION_* to use another.
+ */
 const JOB_PREFIXES: Record<ModelJob, string[]> = {
   vision: ["VISION"],
   text: ["TEXT"],
   planner: ["PLANNER", "TEXT"],
+  caption: ["CAPTION", "PLANNER", "TEXT"],
 };
 
 const OPENAI_DEFAULT_MODEL = "gpt-4o-mini";
@@ -95,6 +101,7 @@ const DEFAULT_TIMEOUT_MS: Record<ModelJob | "default", number> = {
   vision: 45_000,
   text: 45_000,
   planner: 120_000,
+  caption: 90_000,
 };
 
 /** Status codes worth another attempt: rate limits, timeouts, and server-side failures. */
@@ -109,14 +116,18 @@ export function configureRetries(next: Partial<typeof retryPolicy>): void {
 
 export class AIProviderError extends Error {
   readonly kind: "missing_key" | "timeout" | "provider" | "empty" | "rate_limit";
+  /** HTTP status when the service answered with an error. */
+  readonly status?: number;
 
   constructor(
     message: string,
     kind: "missing_key" | "timeout" | "provider" | "empty" | "rate_limit" = "provider",
+    status?: number,
   ) {
     super(message);
     this.name = "AIProviderError";
     this.kind = kind;
+    if (status !== undefined) this.status = status;
   }
 }
 
@@ -227,21 +238,22 @@ export function getConfig(job?: ModelJob): ProviderConfig {
 
 function mapHttpError(status: number, config: ProviderConfig): AIProviderError {
   if (status === 401 || status === 403) {
-    return new AIProviderError(`The AI service rejected the API key. Check ${config.keyVar}.`, "provider");
+    return new AIProviderError(`The AI service rejected the API key. Check ${config.keyVar}.`, "provider", status);
   }
   if (status === 404) {
-    return new AIProviderError(`Model not available. Check ${config.modelVar} (now "${config.model}").`, "provider");
+    return new AIProviderError(`Model not available. Check ${config.modelVar} (now "${config.model}").`, "provider", status);
   }
   if (status === 429) {
     return new AIProviderError(
       "The AI service is rate-limiting requests. Wait a minute and try again.",
       "rate_limit",
+      status,
     );
   }
   if (status >= 500) {
-    return new AIProviderError("The AI service had a server error. Please try again.", "provider");
+    return new AIProviderError("The AI service had a server error. Please try again.", "provider", status);
   }
-  return new AIProviderError("The AI service could not complete this request. Please try again.", "provider");
+  return new AIProviderError("The AI service could not complete this request. Please try again.", "provider", status);
 }
 
 /** How long to wait before the next attempt: the server's Retry-After, else exponential backoff with jitter. */
@@ -556,9 +568,21 @@ export class OpenAIProvider implements AIProvider {
     return repairJsonObject(raw.content, input.jsonSchemaHint ?? input.prompt);
   }
 
-  async generateText(input: { prompt: string; json?: boolean }): Promise<ModelCompletion> {
-    const { supportsJsonResponseFormat, maxTokensField } = getConfig("text");
+  async generateText(input: {
+    prompt: string;
+    json?: boolean;
+    images?: string[];
+    job?: "text" | "caption";
+  }): Promise<ModelCompletion> {
+    const job = input.job ?? "text";
+    const { supportsJsonResponseFormat, maxTokensField } = getConfig(job);
     const wantJson = Boolean(input.json);
+    const userContent = input.images?.length
+      ? [
+          { type: "text", text: input.prompt },
+          ...input.images.map((url) => ({ type: "image_url", image_url: { url } })),
+        ]
+      : input.prompt;
 
     const raw = await chatCompletion({
       ...(wantJson && supportsJsonResponseFormat
@@ -572,9 +596,9 @@ export class OpenAIProvider implements AIProvider {
             ? "You are a precise writing assistant. Respond with valid JSON only."
             : "You are a precise writing assistant.",
         },
-        { role: "user", content: input.prompt },
+        { role: "user", content: userContent },
       ],
-    }, { job: "text" });
+    }, { job });
 
     if (!wantJson) return raw;
     if (extractJsonObjectText(raw.content)) {

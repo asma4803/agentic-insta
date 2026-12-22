@@ -1,6 +1,8 @@
 import { getAIProvider, type AIProvider } from "@/lib/ai/provider";
 import { findImage } from "@/lib/library/images";
-import { loadInstagramPage, loadTopics } from "@/lib/library/content";
+import { loadInstagramPage } from "@/lib/library/content";
+import { findTopic } from "@/lib/planner/topics";
+import { voiceExamples } from "@/lib/planner/voice";
 import { normalizeHashtags } from "@/lib/posts/edits";
 import { checkCopy, writeItemCopy, type CaptionRequest } from "@/lib/planner/captions";
 import { isValidDay, isValidLocalTime, localToUtc } from "@/lib/planner/schedule";
@@ -14,7 +16,7 @@ const ACTIONS: ItemAction[] = ["approve", "reject", "reopen", "posted"];
 function captionRequest(item: PlanItem, note?: string): CaptionRequest {
   const page = loadInstagramPage();
   const plan = getPlan(item.planId);
-  const topic = loadTopics().find((entry) => entry.id === item.topicId);
+  const topic = findTopic(item.topicId);
   if (!plan || !topic) {
     throw new AgentError("The topic for this item is no longer in the library.", 409);
   }
@@ -27,7 +29,17 @@ function captionRequest(item: PlanItem, note?: string): CaptionRequest {
     .filter((other) => other.id !== item.id && other.status !== "rejected")
     .map((other) => other.copy.caption)
     .filter(Boolean);
-  return { page, format: item.format, topic, mood: item.mood, style: plan.settings.style, photos, note, otherCaptions };
+  return {
+    page,
+    format: item.format,
+    topic,
+    mood: item.mood,
+    style: plan.settings.style,
+    photos,
+    note,
+    otherCaptions,
+    voiceExamples: voiceExamples(),
+  };
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {

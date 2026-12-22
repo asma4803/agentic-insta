@@ -9,6 +9,7 @@ import {
 import type { PageProfile } from "@/lib/planner/pageProfile";
 import { timeOfDay, WEEKDAYS } from "@/lib/instagram/review";
 import { addDays, buildSlots, localDay, type Slot } from "@/lib/planner/schedule";
+import { newTopicId } from "@/lib/planner/topics";
 import { AgentError, MOODS, type CallEvent, type ImageRecord, type InstagramPage, type Mood, type ReviewGroup, type Topic } from "@/types/agent";
 import {
   CONFIDENCE_LEVELS,
@@ -44,6 +45,8 @@ export interface PlannerResult {
   summary: string;
   trace: PlanTraceStep[];
   model: string;
+  /** Topics the planner created with propose_topic; saved as drafts with the plan. */
+  proposedTopics: Topic[];
 }
 
 export interface PlannerInput {
@@ -55,7 +58,12 @@ export interface PlannerInput {
   photos: ImageRecord[];
   /** Approved items from earlier plans: their slots and feed days are taken. */
   approved: PlanItem[];
+  /** Topic ids already used by files or earlier proposals, so a new topic gets a fresh id. */
+  takenTopicIds?: Set<string>;
 }
+
+/** At most this many new topics per plan: the note usually needs one. */
+const MAX_PROPOSED_TOPICS = 3;
 
 interface Session extends PlannerInput {
   slots: Slot[];
@@ -66,6 +74,7 @@ interface Session extends PlannerInput {
   finishWarned: boolean;
   summary: string | null;
   trace: PlanTraceStep[];
+  proposedTopics: Topic[];
 }
 
 const TOOLS: ToolSpec[] = [
@@ -84,25 +93,45 @@ const TOOLS: ToolSpec[] = [
   {
     name: "list_photos",
     description:
-      "Unused photos you may plan with, with their description, themes, moods, and subjects. Optionally filter by theme or mood. Photos already placed in this plan are left out.",
+      "Unused photos not yet placed in this plan: description, tags, strength (1-10), themes, moods, series, and when taken. The same list is in the briefing; call this to refresh it or to filter.",
     parameters: {
       type: "object",
       properties: {
         theme: { type: "string", description: "Only photos with this theme." },
         mood: { type: "string", enum: [...MOODS], description: "Only photos that carry this mood." },
+        tag: { type: "string", description: "Only photos with a tag containing this word, e.g. flower." },
+        series: { type: "string", description: "Only photos in this series." },
       },
       required: [],
     },
   },
   {
     name: "list_topics",
-    description: "The photographer's caption topics: id, title, theme, idea, and the moods each suits.",
+    description: "The photographer's caption topics (and any you proposed): id, title, theme, idea, and the moods each suits.",
     parameters: { type: "object", properties: {}, required: [] },
+  },
+  {
+    name: "propose_topic",
+    description:
+      "Create a caption topic when the photos or the photographer's note are about something no topic covers (e.g. a flower that grows outside the house). It is saved as a draft the photographer can keep. Then use its id in add_item.",
+    parameters: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "Short title, e.g. \"Harsinghar by the door\"." },
+        idea: { type: "string", description: "One or two sentences: what posts on this topic show and say. Only facts from the note and the photos." },
+        theme: { type: "string", description: "A page theme if one fits, else a short new lowercase-hyphenated label." },
+        moods: { type: "array", items: { type: "string", enum: [...MOODS] } },
+        hooks: { type: "array", items: { type: "string" }, description: "Up to 3 short lines in the page's voice, for inspiration." },
+        avoid: { type: "array", items: { type: "string" }, description: "Things captions on this topic must not claim." },
+        reason: { type: "string", description: "Why this topic is needed, for the photographer." },
+      },
+      required: ["title", "idea", "moods", "reason"],
+    },
   },
   {
     name: "add_item",
     description:
-      "Put one post in the plan. Photo counts: single 1, carousel 2-10, story 1-3, reel 3-10 (a photo slideshow). At least one photo must have the topic's theme. Do not write captions; they are written afterwards.",
+      "Put one post in the plan. Photo counts: single 1, carousel 2-10, story 1-3, reel 3-10 (a photo slideshow). The photos must show what the topic is about. Do not write captions; they are written afterwards with the photos in view.",
     parameters: {
       type: "object",
       properties: {
@@ -167,24 +196,26 @@ function systemPrompt(session: Session): string {
     settings.note ? `Request from the photographer: ${settings.note}` : "",
     "",
     "How to choose:",
-    "- Single: one photo strong enough to stand alone.",
-    "- Carousel: 2-10 photos that belong together (same theme, a sequence, matching light). Carousels tend to earn saves.",
+    "- Single: one photo strong enough to stand alone; prefer strength 7 or more.",
+    "- Carousel: 2-10 photos that belong together, usually from one series (taken minutes apart: same subject and light). Order them as a sequence. Carousels tend to earn saves.",
     "- Reel: a slideshow of 3-10 photos with motion or a clear progression; only when there are enough related photos.",
-    `- At most ${settings.postsPerWeek} feed posts in each 7-day week of the plan, never on back-to-back days while the week has room (slots with nextToFeedPost true are refused then).`,
-    "- Every photo in an item must have the topic's theme.",
-    "- Vary themes and moods across consecutive posts. Match each photo's mood to the topic.",
+    "- A series is one moment. Do not spend its near-identical frames as separate singles; use its best frame as a single, or its best 3-6 frames as one carousel or reel, and leave the rest for later plans.",
+    `- At most ${settings.postsPerWeek} feed posts in each 7-day week of the plan, never on back-to-back days while the week has room (slots next to a feed post are refused then).`,
+    "- Match photos to topics by what they actually show (description and tags). Themes come from automatic tagging and can be wrong.",
+    "- If the photographer's note, or a group of photos, is about something no topic covers, call propose_topic first and use the new topic.",
+    "- Vary topics and moods across consecutive posts. Match each photo's mood to the topic.",
     "- Don't spend all strong photos in the first week; keep the schedule sustainable.",
     "- If there are not enough photos for the target, plan fewer and say so in the summary.",
     ...(session.profile.performance
       ? [
           "- The page profile includes the account's Instagram history: recent posts (avoid repeating what was just posted), cadence, and likes + comments by format, weekday, and time of day.",
-          "- Each posting slot carries a history line for its time of day and weekday. Between free slots, prefer the one whose history is stronger, and say which numbers you used (e.g. \"evening: median 12 vs afternoon 7\"). Never claim a slot's time is something it is not.",
+          "- The profile's performance has medians by time of day and by weekday (list_posting_slots shows them per slot). Between free slots, prefer the stronger one, and say which numbers you used (e.g. \"evening: median 12 vs afternoon 7\"). Never claim a slot's time is something it is not.",
           "- The format medians are a hint for choosing between formats when the photos allow more than one.",
           `- Groups with enoughData false (fewer than ${session.profile.performance.minGroupSize} posts) are too small to compare. There is no reach or saves data, so differences are hints, not proof.`,
         ]
       : ["- Be honest in reasoning: without engagement data, timing comes from general posting windows."]),
     "",
-    "Process: call get_page_profile, list_posting_slots, list_topics, and list_photos; then add_item for each post; then finish.",
+    "Process: the briefing in the first message has the profile, slots, topics, and photos. Propose a topic if needed, then add_item for each post, then finish. Call the list tools only to refresh or filter.",
   ]
     .filter((line) => line !== "")
     .join("\n");
@@ -253,10 +284,85 @@ function photoView(photo: ImageRecord) {
   return {
     id: photo.id,
     description: photo.description,
+    tags: photo.tags,
+    strength: photo.strength,
     themes: photo.themes,
     moods: photo.moods,
-    subjects: photo.subjects,
+    series: photo.seriesId,
+    taken: photo.capturedAt?.slice(0, 16).replace("T", " ") ?? null,
   };
+}
+
+/** One line per photo for the briefing: id, strength, tags, themes, moods, and the description. */
+function photoLine(photo: ImageRecord): string {
+  return [
+    `  ${photo.id}`,
+    photo.strength !== null ? `strength ${photo.strength}` : "",
+    photo.tags.length ? `tags: ${photo.tags.join(", ")}` : "",
+    `themes: ${photo.themes.join(", ") || "none"}`,
+    `moods: ${photo.moods.join(", ") || "none"}`,
+    `"${photo.description}"`,
+  ]
+    .filter(Boolean)
+    .join(" | ");
+}
+
+/**
+ * Everything the planner needs, in the first message, so it does not spend turns on reads.
+ * Photos are grouped by series; slots are listed compactly (their engagement is in the profile).
+ */
+function briefing(session: Session): string {
+  const profile = {
+    ...session.profile,
+    planSettings: {
+      feedTarget: session.feedTarget,
+      storyLimit: session.storyLimit,
+      formats: session.settings.formats,
+      captionStyle: session.settings.style,
+    },
+  };
+
+  const byDay = new Map<string, string[]>();
+  for (const slot of session.slots) byDay.set(slot.day, [...(byDay.get(slot.day) ?? []), slot.id.slice(11)]);
+  const taken = new Set(session.approved.map((item) => localDay(new Date(item.scheduledAt), session.page.timezone)));
+  const slotLines = [...byDay.entries()].map(
+    ([day, times]) =>
+      `  ${day} ${WEEKDAYS[new Date(`${day}T00:00:00Z`).getUTCDay()]!.slice(0, 3)}: ${times.map((time) => `${time} (${timeOfDay(time)})`).join(", ")}${taken.has(day) ? " - already has an approved post" : ""}`,
+  );
+
+  const topicLines = session.topics.map(
+    (topic) => `  ${topic.id} (theme ${topic.theme}; moods ${topic.moods.join(", ")}): ${topic.title}. ${topic.idea}`,
+  );
+
+  const series = new Map<string, ImageRecord[]>();
+  const singles: ImageRecord[] = [];
+  for (const photo of [...session.photos].sort((a, b) => (a.capturedAt ?? "~").localeCompare(b.capturedAt ?? "~") || a.id.localeCompare(b.id))) {
+    if (photo.seriesId) series.set(photo.seriesId, [...(series.get(photo.seriesId) ?? []), photo]);
+    else singles.push(photo);
+  }
+  const when = (photo: ImageRecord) => photo.capturedAt?.slice(0, 16).replace("T", " ") ?? "unknown time";
+  const photoBlocks = [
+    ...[...series.entries()].map(([id, photos]) =>
+      [`Series ${id}: ${photos.length} photos taken ${when(photos[0]!)} to ${when(photos.at(-1)!).slice(11)}`, ...photos.map(photoLine)].join("\n"),
+    ),
+    singles.length ? ["Photos on their own:", ...singles.map((photo) => `${photoLine(photo)} | taken ${when(photo)}`)].join("\n") : "",
+  ].filter(Boolean);
+
+  return [
+    "Plan my posts for this window. Everything you need is below.",
+    "",
+    "PAGE PROFILE",
+    JSON.stringify(profile),
+    "",
+    `POSTING SLOTS (slot id = date + "T" + time, e.g. ${session.slots[0]?.id ?? "2026-01-05T19:00"}; times in ${session.page.timezone})`,
+    ...slotLines,
+    "",
+    "TOPICS",
+    ...topicLines,
+    "",
+    `PHOTOS (${session.photos.length} unused; photos in one series were taken minutes apart)`,
+    ...photoBlocks,
+  ].join("\n");
 }
 
 // ---- tool handlers: each returns text for the model ----
@@ -301,14 +407,18 @@ function listPhotos(session: Session, args: Record<string, unknown>): string {
   const used = usedPhotoIds(session);
   const theme = typeof args.theme === "string" ? args.theme : "";
   const mood = typeof args.mood === "string" ? args.mood : "";
+  const tag = typeof args.tag === "string" ? args.tag.toLowerCase() : "";
+  const series = typeof args.series === "string" ? args.series : "";
   const photos = session.photos.filter(
     (photo) =>
       !used.has(photo.id) &&
       (!theme || photo.themes.includes(theme)) &&
-      (!mood || photo.moods.includes(mood as Mood)),
+      (!mood || photo.moods.includes(mood as Mood)) &&
+      (!tag || photo.tags.some((entry) => entry.includes(tag))) &&
+      (!series || photo.seriesId === series),
   );
   if (photos.length === 0) {
-    return used.size > 0 && !theme && !mood
+    return used.size > 0 && !theme && !mood && !tag && !series
       ? "Every available photo is already in this plan."
       : "No unused photos match that filter.";
   }
@@ -364,15 +474,12 @@ function addItem(session: Session, args: Record<string, unknown>): string {
   }
 
   const topic = session.topics.find((item) => item.id === args.topicId);
-  if (!topic) problems.push("topicId must be an id from list_topics.");
-  else {
-    const offTheme = photos.filter((photo) => !photo.themes.includes(topic.theme)).map((photo) => photo.id);
-    if (offTheme.length > 0) {
-      problems.push(
-        `${offTheme.join(", ")} ${offTheme.length === 1 ? "does" : "do"} not have the topic's theme "${topic.theme}". Every photo in an item must fit its topic.`,
-      );
-    }
-  }
+  if (!topic) problems.push("topicId must be an id from the topic list (or one you created with propose_topic).");
+  // Themes come from automatic tagging and can be wrong, so a mismatch is a note, not a refusal.
+  const offTheme =
+    topic && topic.source !== "agent"
+      ? photos.filter((photo) => !photo.themes.includes(topic.theme)).map((photo) => photo.id)
+      : [];
 
   const mood = typeof args.mood === "string" && (MOODS as readonly string[]).includes(args.mood) ? (args.mood as Mood) : null;
   if (!mood) problems.push(`mood must be one of ${MOODS.join(", ")}.`);
@@ -409,13 +516,59 @@ function addItem(session: Session, args: Record<string, unknown>): string {
   session.items.push({ ref, slot, format, photoIds, topic, mood, reasoning, confidence: capped });
   const feed = countFeed(session);
   const weeks = Array.from({ length: session.settings.weeks }, (_, week) => `week ${week + 1}: ${feedInWeek(session, week)}`);
-  return `Added ${ref}: ${format} on ${slot.label}, ${photoIds.join(", ")}, topic ${topic.id}. Feed posts: ${feed} of ${session.feedTarget} (${weeks.join(", ")}; at most ${session.settings.postsPerWeek} per week).${
+  const themeNote = offTheme.length
+    ? ` Note: ${offTheme.join(", ")} ${offTheme.length === 1 ? "is" : "are"} not tagged "${topic.theme}"; keep it only if the photos really show the topic.`
+    : "";
+  return `Added ${ref}: ${format} on ${slot.label}, ${photoIds.join(", ")}, topic ${topic.id}.${themeNote} Feed posts: ${feed} of ${session.feedTarget} (${weeks.join(", ")}; at most ${session.settings.postsPerWeek} per week).${
     feed >= session.feedTarget
       ? session.settings.formats.includes("story")
         ? " The feed target is reached: add stories if they help, then call finish with a summary."
         : " The feed target is reached: call finish now with a short summary."
       : ""
   }`;
+}
+
+function stringArray(value: unknown, max: number): string[] {
+  return Array.isArray(value)
+    ? value.filter((entry): entry is string => typeof entry === "string").map((entry) => entry.trim()).filter(Boolean).slice(0, max)
+    : [];
+}
+
+function proposeTopic(session: Session, args: Record<string, unknown>): string {
+  const problems: string[] = [];
+  const title = typeof args.title === "string" ? args.title.trim() : "";
+  const idea = typeof args.idea === "string" ? args.idea.trim() : "";
+  const reason = typeof args.reason === "string" ? args.reason.trim() : "";
+  if (title.length < 3 || title.length > 60) problems.push("title must be 3 to 60 characters.");
+  if (idea.length < 10 || idea.length > 400) problems.push("idea must be one or two sentences.");
+  if (!reason) problems.push("reason must say why the topic is needed.");
+  const moods = stringArray(args.moods, 3).filter((mood): mood is Mood => (MOODS as readonly string[]).includes(mood));
+  if (moods.length === 0) problems.push(`moods must include at least one of ${MOODS.join(", ")}.`);
+  if (session.proposedTopics.length >= MAX_PROPOSED_TOPICS) problems.push(`At most ${MAX_PROPOSED_TOPICS} new topics per plan.`);
+  const duplicate = session.topics.find((topic) => topic.title.toLowerCase() === title.toLowerCase());
+  if (duplicate) problems.push(`Topic ${duplicate.id} already has that title; use it.`);
+  if (problems.length > 0) return `Not created. ${problems.join(" ")}`;
+
+  const rawTheme = typeof args.theme === "string" ? args.theme.trim().toLowerCase() : "";
+  const theme = session.page.themes.includes(rawTheme)
+    ? rawTheme
+    : rawTheme.replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 30) || "note";
+  const taken = new Set([...(session.takenTopicIds ?? []), ...session.topics.map((topic) => topic.id)]);
+  const topic: Topic = {
+    id: newTopicId(title, taken),
+    title,
+    theme,
+    idea,
+    moods,
+    hooks: stringArray(args.hooks, 3),
+    avoid: stringArray(args.avoid, 5),
+    source: "agent",
+    status: "draft",
+    reason,
+  };
+  session.topics.push(topic);
+  session.proposedTopics.push(topic);
+  return `Created topic ${topic.id} (theme ${theme}). It is a draft the photographer can keep. Use topicId "${topic.id}" in add_item.`;
 }
 
 function removeItem(session: Session, args: Record<string, unknown>): string {
@@ -505,6 +658,9 @@ function runTool(session: Session, call: ToolCall, profile: PageProfile, emit: E
         session.topics.map((topic) => ({ id: topic.id, title: topic.title, theme: topic.theme, idea: topic.idea, moods: topic.moods })),
       );
       break;
+    case "propose_topic":
+      result = proposeTopic(session, args);
+      break;
     case "add_item":
       result = addItem(session, args);
       break;
@@ -529,10 +685,19 @@ function runTool(session: Session, call: ToolCall, profile: PageProfile, emit: E
     durationMs: Math.round(performance.now() - started),
     usage: null,
   });
-  if (["add_item", "remove_item", "finish"].includes(call.name)) {
+  if (["propose_topic", "add_item", "remove_item", "finish"].includes(call.name)) {
     session.trace.push({ tool: call.name, summary: clip(result, 300) });
   }
   return result;
+}
+
+/**
+ * Text a model wrote next to its tool calls, as kept in the conversation. Some self-hosted models
+ * leak their reasoning channel here; it is dropped, and the rest is clipped, so it does not
+ * grow every later turn.
+ */
+function assistantText(content: string): string {
+  return clip(content.replace(/<\|channel>[\s\S]*?<channel\|>/g, " ").replace(/<\|?channel\|?>/g, " "), 600);
 }
 
 export async function runPlanner(
@@ -560,11 +725,14 @@ export async function runPlanner(
     finishWarned: false,
     summary: null,
     trace: [],
+    // A copy: proposed topics are added to this session only.
+    topics: [...input.topics],
+    proposedTopics: [],
   };
 
   const messages: ChatMessage[] = [
     { role: "system", content: systemPrompt(session) },
-    { role: "user", content: "Plan my posts for this window." },
+    { role: "user", content: briefing(session) },
   ];
   // PLANNER_MODEL / PLANNER_BASE_URL / PLANNER_API_KEY are applied by the provider.
   let modelName = "";
@@ -604,14 +772,20 @@ export async function runPlanner(
 
     messages.push({
       role: "assistant",
-      content: completion.content,
+      content: assistantText(completion.content),
       tool_calls: calls.map((call) => ({ id: call.id, type: "function", function: { name: call.name, arguments: call.arguments } })),
     });
     for (const call of calls) {
       messages.push({ role: "tool", tool_call_id: call.id, content: runTool(session, call, input.profile, emit) });
     }
     if (session.summary !== null) {
-      return { items: session.items, summary: session.summary, trace: session.trace, model: modelName };
+      return {
+        items: session.items,
+        summary: session.summary,
+        trace: session.trace,
+        model: modelName,
+        proposedTopics: session.proposedTopics.filter((topic) => session.items.some((item) => item.topic.id === topic.id)),
+      };
     }
   }
 
@@ -623,6 +797,7 @@ export async function runPlanner(
       summary: "The planner stopped before writing its summary. These are the posts it placed; review them as usual.",
       trace: session.trace,
       model: modelName,
+      proposedTopics: session.proposedTopics.filter((topic) => session.items.some((item) => item.topic.id === topic.id)),
     };
   }
   throw new AgentError("The planner could not build a plan. Please try again.", 502);

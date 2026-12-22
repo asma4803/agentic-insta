@@ -45,4 +45,5 @@ next-env.d.ts
 
 # photo inbox: originals stay local (only the folder is tracked)
 /content/inbox/*
+/content/library/*
 !/content/inbox/.gitkeep

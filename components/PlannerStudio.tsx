@@ -9,7 +9,8 @@ import { LibraryPanel } from "@/components/LibraryPanel";
 import { PlanItemCard } from "@/components/PlanItemCard";
 import { RunsPanel } from "@/components/RunsPanel";
 import { StyleSelector } from "@/components/StyleSelector";
-import type { CallEvent, CaptionStyle, PageSummary } from "@/types/agent";
+import { TopicSuggestions } from "@/components/TopicSuggestions";
+import type { CallEvent, CaptionStyle, PageSummary, Topic } from "@/types/agent";
 import { PLAN_FORMATS, type Plan, type PlanFormat, type PlanItem } from "@/types/plan";
 
 interface PlannerStudioProps {
@@ -42,6 +43,7 @@ export function PlannerStudio({ page, timeZone, defaultStartDate, initialLibrary
 
   const [plan, setPlan] = useState<Plan | null>(null);
   const [approvedElsewhere, setApprovedElsewhere] = useState<PlanItem[]>([]);
+  const [planTopics, setPlanTopics] = useState<Topic[]>([]);
   const [calls, setCalls] = useState<CallEvent[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -53,9 +55,10 @@ export function PlannerStudio({ page, timeZone, defaultStartDate, initialLibrary
     try {
       const response = await fetch("/api/plans/latest");
       if (!response.ok) return;
-      const data = (await response.json()) as { plan: Plan | null; approvedElsewhere: PlanItem[] };
+      const data = (await response.json()) as { plan: Plan | null; approvedElsewhere: PlanItem[]; topics?: Topic[] };
       setPlan(data.plan);
       setApprovedElsewhere(data.approvedElsewhere);
+      setPlanTopics(data.topics ?? []);
     } catch {
       // The form still works; the plan shows after the next build.
     }
@@ -272,6 +275,8 @@ export function PlannerStudio({ page, timeZone, defaultStartDate, initialLibrary
               </ul>
             ) : null}
           </div>
+
+          <TopicSuggestions key={`${plan.id}:${planTopics.map((topic) => topic.id).join(",")}`} topics={planTopics} />
 
           {sortedItems.map((item) => (
             <PlanItemCard key={item.id} item={item} timeZone={plan.timezone} onChange={replaceItem} onPhotosChanged={refreshLibrary} />

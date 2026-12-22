@@ -12,6 +12,7 @@ interface RunsPanelProps {
 const KIND_LABEL: Record<RunSummary["kind"], string> = {
   plan: "Plan",
   ingest: "Ingest",
+  retag: "Retag library",
   copy: "Regenerate copy",
 };
 

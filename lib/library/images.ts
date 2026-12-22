@@ -19,6 +19,10 @@ interface ImageRow {
   status: ImageStatus;
   locked_by: string | null;
   instagram_media_id: string | null;
+  tags: string;
+  strength: number | null;
+  captured_at: string | null;
+  series_id: string | null;
 }
 
 function parseList(value: string): string[] {
@@ -42,13 +46,18 @@ function toRecord(row: ImageRow): ImageRecord {
     moods: parseList(row.moods).filter((mood): mood is Mood => moods.has(mood)),
     subjects: parseList(row.subjects),
     status: row.status,
+    tags: parseList(row.tags),
+    strength: row.strength,
+    capturedAt: row.captured_at,
+    seriesId: row.series_id,
   };
   if (row.locked_by) record.lockedBy = row.locked_by;
   if (row.instagram_media_id) record.instagramMediaId = row.instagram_media_id;
   return record;
 }
 
-const RECORD_COLUMNS = "id, file, description, themes, moods, subjects, status, locked_by, instagram_media_id";
+const RECORD_COLUMNS =
+  "id, file, description, themes, moods, subjects, status, locked_by, instagram_media_id, tags, strength, captured_at, series_id";
 
 export function listImages(): ImageRecord[] {
   const rows = getDb()
@@ -122,6 +131,9 @@ export interface NewImage {
   themes: string[];
   moods: Mood[];
   subjects: string[];
+  tags: string[];
+  strength: number | null;
+  capturedAt: string | null;
 }
 
 export function insertImage(image: NewImage) {
@@ -130,8 +142,8 @@ export function insertImage(image: NewImage) {
     .prepare(`
       INSERT INTO images
         (id, file, source_name, source_sha256, sha256, phash, source_phash, width, height,
-         description, themes, moods, subjects, status, ingested_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?)
+         description, themes, moods, subjects, tags, strength, captured_at, tagged_at, status, ingested_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'available', ?, ?)
     `)
     .run(
       image.id,
@@ -147,9 +159,68 @@ export function insertImage(image: NewImage) {
       JSON.stringify(image.themes),
       JSON.stringify(image.moods),
       JSON.stringify(image.subjects),
+      JSON.stringify(image.tags),
+      image.strength,
+      image.capturedAt,
+      now,
       now,
       now,
     );
+}
+
+/** Photos to (re)tag: never tagged with tags and strength, or every non-rejected photo. */
+export function listImagesToTag(all: boolean): Array<{ id: string; file: string; sourceName: string | null; capturedAt: string | null }> {
+  return (
+    getDb()
+      .prepare(
+        `SELECT id, file, source_name, captured_at FROM images WHERE status != 'rejected' ${all ? "" : "AND tagged_at IS NULL"} ORDER BY id`,
+      )
+      .all() as Array<{ id: string; file: string; source_name: string | null; captured_at: string | null }>
+  ).map((row) => ({ id: row.id, file: row.file, sourceName: row.source_name, capturedAt: row.captured_at }));
+}
+
+export function updateImageTags(
+  id: string,
+  tags: { description: string; subjects: string[]; moods: Mood[]; themes: string[]; tags: string[]; strength: number | null },
+  capturedAt: string | null,
+) {
+  const now = new Date().toISOString();
+  getDb()
+    .prepare(
+      `UPDATE images SET description = ?, subjects = ?, moods = ?, themes = ?, tags = ?, strength = ?,
+         captured_at = COALESCE(?, captured_at), tagged_at = ?, updated_at = ? WHERE id = ?`,
+    )
+    .run(
+      tags.description,
+      JSON.stringify(tags.subjects),
+      JSON.stringify(tags.moods),
+      JSON.stringify(tags.themes),
+      JSON.stringify(tags.tags),
+      tags.strength,
+      capturedAt,
+      now,
+      now,
+      id,
+    );
+}
+
+/** Every photo's capture time and hash, for grouping into series. */
+export function listSeriesInputs(): Array<{ id: string; capturedAt: string | null; phash: string | null }> {
+  return (
+    getDb().prepare("SELECT id, captured_at, phash FROM images WHERE status != 'rejected'").all() as Array<{
+      id: string;
+      captured_at: string | null;
+      phash: string | null;
+    }>
+  ).map((row) => ({ id: row.id, capturedAt: row.captured_at, phash: row.phash }));
+}
+
+export function saveSeries(assignments: Map<string, string | null>) {
+  const db = getDb();
+  transaction(db, () => {
+    const update = db.prepare("UPDATE images SET series_id = ? WHERE id = ?");
+    for (const [id, seriesId] of assignments) update.run(seriesId, id);
+  });
 }
 
 export function listImagesMissingHashes(): Array<{ id: string; file: string }> {
@@ -312,4 +383,13 @@ export function matchLibraryToInstagram(): InstagramMatchResult {
     }
     return result;
   });
+}
+
+export function tagCounts(): { untagged: number; series: number } {
+  const row = getDb()
+    .prepare(
+      "SELECT SUM(tagged_at IS NULL) AS untagged, COUNT(DISTINCT series_id) AS series FROM images WHERE status != 'rejected'",
+    )
+    .get() as { untagged: number | null; series: number };
+  return { untagged: row.untagged ?? 0, series: row.series };
 }

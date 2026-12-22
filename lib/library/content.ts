@@ -256,19 +256,10 @@ export function assertLibraryReady(
       409,
     );
   }
-
-  const topicThemes = new Set(topics.map((topic) => topic.theme));
-  const usable = page.themes.filter(
-    (theme) =>
-      topicThemes.has(theme) && available.some((image) => image.themes.includes(theme)),
-  );
-
-  if (usable.length === 0) {
-    throw new AgentError(
-      "No unused photo shares a theme with a topic. Ingest more photos, or add a topic for the themes your photos have.",
-      409,
-    );
-  }
+  // Themes are soft labels now: the planner matches photos to topics by what they show, and can
+  // propose a topic for photos no topic covers. Unused photos and one topic file are enough.
+  void page;
+  void topics;
 }
 
 /**

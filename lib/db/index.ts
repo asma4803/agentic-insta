@@ -148,6 +148,34 @@ const MIGRATIONS: string[] = [
     PRIMARY KEY (run_id, call_id)
   );
   `,
+  `
+  -- Open tagging: free tags and a strength score next to the page themes, the capture time
+  -- (read from EXIF before it is stripped), and the series of near-simultaneous shots.
+  ALTER TABLE images ADD COLUMN captured_at TEXT;
+  ALTER TABLE images ADD COLUMN tags TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE images ADD COLUMN strength INTEGER;
+  ALTER TABLE images ADD COLUMN series_id TEXT;
+  -- Set when the photo was tagged with tags and strength; null means "retag me".
+  ALTER TABLE images ADD COLUMN tagged_at TEXT;
+  CREATE INDEX images_series ON images (series_id);
+
+  -- Topics the planner proposes. Files in content/library/topics stay the hand-written source;
+  -- a draft topic belongs to one plan until the photographer keeps or discards it.
+  CREATE TABLE topics (
+    id          TEXT PRIMARY KEY,
+    title       TEXT NOT NULL,
+    theme       TEXT NOT NULL,
+    idea        TEXT NOT NULL,
+    moods       TEXT NOT NULL DEFAULT '[]',
+    hooks       TEXT NOT NULL DEFAULT '[]',
+    avoid       TEXT NOT NULL DEFAULT '[]',
+    status      TEXT NOT NULL CHECK (status IN ('draft', 'kept', 'discarded')),
+    plan_id     TEXT,
+    reason      TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+  );
+  `,
 ];
 
 const globalForDb = globalThis as typeof globalThis & { __appDb?: DatabaseSync };

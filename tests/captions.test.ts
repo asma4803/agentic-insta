@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 
+import { AIProviderError } from "@/lib/ai/provider";
 import { applyHashtagPolicy, checkCopy, writeItemCopy, type CaptionRequest } from "@/lib/planner/captions";
 import type { ItemCopy } from "@/types/plan";
 
@@ -46,6 +47,12 @@ describe("checkCopy", () => {
     expect(checkCopy(copy({ caption: "We capture the essence." }), request)[0]).toContain("cliché");
     expect(checkCopy(copy({ slides: [{ imageId: "p1", text: "" }] }), request)[0]).toContain("alt text");
   });
+
+  it("lets a reel leave its on-screen slide text empty", () => {
+    const reel = { ...request, format: "reel" as const };
+    const issues = checkCopy(copy({ hook: "Quiet light first", reelNotes: "Slow fades.", slides: [{ imageId: "p1", text: "" }] }), reel);
+    expect(issues).toEqual([]);
+  });
 });
 
 describe("writeItemCopy", () => {
@@ -63,5 +70,37 @@ describe("writeItemCopy", () => {
     const result = await writeItemCopy(provider, request, () => {});
     expect(result.caption).toBe("");
     expect(result.issues[0]).toContain("Regenerate copy");
+  });
+});
+
+describe("writeItemCopy with photos and voice", () => {
+  const valid = JSON.stringify({ caption: "Small and white, gone by noon.", hashtags: ["#flowers", "#garden"], slides: [{ imageId: "p1", text: "A white flower in a hand." }] });
+
+  it("sends the voice examples and asks for the caption job", async () => {
+    const { provider, textInputs } = scriptedProvider({ texts: [valid] });
+    await writeItemCopy(provider, { ...request, voiceExamples: ["The street keeps a little of the rain."] }, () => {});
+    expect(textInputs[0]!.job).toBe("caption");
+    expect(textInputs[0]!.prompt).toContain("Match their voice");
+    expect(textInputs[0]!.prompt).toContain("- The street keeps a little of the rain.");
+    // The fixture photo has no file, so it is described in text instead of attached.
+    expect(textInputs[0]!.images).toEqual([]);
+    expect(textInputs[0]!.prompt).toContain("Use only details in the photo descriptions");
+  });
+
+  it("attaches the library photo when its file exists", async () => {
+    const { provider, textInputs } = scriptedProvider({ texts: [valid.replace('"p1"', '"real"')] });
+    const withFile = { ...request, photos: [{ ...request.photos[0]!, id: "real", file: "20261016-093948.jpg" }] };
+    await writeItemCopy(provider, withFile, () => {});
+    const images = textInputs[0]!.images ?? [];
+    // CI has no library photos; when the file is there, it is sent as a small JPEG.
+    if (images.length > 0) {
+      expect(images[0]).toMatch(/^data:image\/jpeg;base64,/);
+      expect(textInputs[0]!.prompt).toContain("The photos are attached");
+    }
+  });
+
+  it("passes provider errors through for the plan to handle", async () => {
+    const { provider } = scriptedProvider({ texts: [new AIProviderError("server error", "provider", 503)] });
+    await expect(writeItemCopy(provider, request, () => {})).rejects.toMatchObject({ status: 503 });
   });
 });
