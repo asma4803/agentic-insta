@@ -40,6 +40,7 @@ export function PlannerStudio({ page, timeZone, defaultStartDate, initialLibrary
   const [formats, setFormats] = useState<PlanFormat[]>([...PLAN_FORMATS]);
   const [style, setStyle] = useState<CaptionStyle>("Minimal");
   const [note, setNote] = useState("");
+  const [instruction, setInstruction] = useState("");
 
   const [plan, setPlan] = useState<Plan | null>(null);
   const [approvedElsewhere, setApprovedElsewhere] = useState<PlanItem[]>([]);
@@ -84,21 +85,33 @@ export function PlannerStudio({ page, timeZone, defaultStartDate, initialLibrary
     );
   }
 
-  async function buildPlan() {
+  function buildPlan() {
+    return streamPlan("/api/plans", { startDate, weeks, postsPerWeek, formats, style, note });
+  }
+
+  async function revisePlan() {
+    if (!plan) return;
+    const done = await streamPlan(`/api/plans/${plan.id}/revise`, { instruction: instruction.trim() });
+    if (done) setInstruction("");
+  }
+
+  /** Sends a plan request and follows its event stream. Returns true when a plan arrived. */
+  async function streamPlan(url: string, body: unknown): Promise<boolean> {
     setLoading(true);
     setError(null);
     setCalls([]);
     let finished = false;
+    let planned = false;
     try {
-      const response = await fetch("/api/plans", {
+      const response = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ startDate, weeks, postsPerWeek, formats, style, note }),
+        body: JSON.stringify(body),
       });
       if (!response.ok || !response.body) {
         const data = (await response.json().catch(() => ({}))) as { error?: string };
         setError(data.error ?? "Could not reach the server. Please try again.");
-        return;
+        return false;
       }
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -116,6 +129,7 @@ export function PlannerStudio({ page, timeZone, defaultStartDate, initialLibrary
           if (event.type === "call") applyCall(event);
           else if (event.type === "plan") {
             finished = true;
+            planned = true;
             setPlan(event.plan);
           } else {
             finished = true;
@@ -131,6 +145,7 @@ export function PlannerStudio({ page, timeZone, defaultStartDate, initialLibrary
       refreshLibrary();
       void loadLatest();
     }
+    return planned;
   }
 
   function replaceItem(next: PlanItem) {
@@ -275,6 +290,41 @@ export function PlannerStudio({ page, timeZone, defaultStartDate, initialLibrary
               </ul>
             ) : null}
           </div>
+
+          {counts.proposed > 0 ? (
+            <form
+              className="max-w-2xl space-y-2"
+              onSubmit={(event) => {
+                event.preventDefault();
+                void revisePlan();
+              }}
+            >
+              <label htmlFor="revise-instruction" className={fieldLabel}>
+                Revise this plan
+              </label>
+              <div className="flex flex-wrap gap-3">
+                <input
+                  id="revise-instruction"
+                  className={`${inputClass} min-w-0 flex-1`}
+                  value={instruction}
+                  maxLength={500}
+                  disabled={loading}
+                  placeholder="e.g. swap Friday for a carousel, fewer coffee posts"
+                  onChange={(event) => setInstruction(event.target.value)}
+                />
+                <button
+                  type="submit"
+                  disabled={loading || instruction.trim().length < 3}
+                  className="rounded-sm border border-[var(--ink)] px-4 py-2 text-sm text-[var(--ink)] transition hover:bg-[var(--ink)] hover:text-[var(--paper)] disabled:opacity-40"
+                >
+                  {loading ? "Revising…" : "Revise"}
+                </button>
+              </div>
+              <p className="text-xs text-[var(--muted)]">
+                Changes only the proposed items. Items you leave alone keep their captions.
+              </p>
+            </form>
+          ) : null}
 
           <TopicSuggestions key={`${plan.id}:${planTopics.map((topic) => topic.id).join(",")}`} topics={planTopics} />
 

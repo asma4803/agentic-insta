@@ -203,6 +203,24 @@ const MIGRATIONS: string[] = [
   DROP TABLE topics;
   ALTER TABLE topics_v2 RENAME TO topics;
   `,
+  `
+  -- What the photographer did with each item, so later plans can learn from it: why an item was
+  -- rejected, how a caption or time was edited, what a regenerate note asked for, what was approved.
+  -- The item is copied in (topic, format, photos, caption) so feedback outlives the item's plan.
+  CREATE TABLE item_feedback (
+    seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+    item_id      TEXT NOT NULL,
+    kind         TEXT NOT NULL CHECK (kind IN ('reject', 'approve', 'edit_caption', 'edit_time', 'regenerate')),
+    reason       TEXT CHECK (reason IN ('photo', 'topic', 'caption', 'time', 'other')),
+    note         TEXT,
+    before       TEXT,
+    after        TEXT,
+    format       TEXT NOT NULL,
+    topic_title  TEXT NOT NULL,
+    image_ids    TEXT NOT NULL,
+    created_at   TEXT NOT NULL
+  );
+  `,
 ];
 
 const globalForDb = globalThis as typeof globalThis & { __appDb?: DatabaseSync };

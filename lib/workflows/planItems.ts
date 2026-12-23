@@ -7,6 +7,7 @@ import { normalizeHashtags } from "@/lib/posts/edits";
 import { checkCopy, writeItemCopy, type CaptionRequest } from "@/lib/planner/captions";
 import { isValidDay, isValidLocalTime, localToUtc } from "@/lib/planner/schedule";
 import { startRun } from "@/lib/runs/store";
+import { readPreferences, recordFeedback, REJECT_REASONS, type RejectReason } from "@/lib/planner/feedback";
 import { applyItemAction, getItem, getPlan, updateItem, type ItemAction } from "@/lib/planner/store";
 import { AgentError, type CallEvent } from "@/types/agent";
 import type { ItemCopy, PlanItem } from "@/types/plan";
@@ -40,6 +41,7 @@ function captionRequest(item: PlanItem, note?: string): CaptionRequest {
     otherCaptions,
     usedCaptions: usedCaptions().filter((caption) => caption !== item.copy.caption),
     voiceExamples: voiceExamples(),
+    preferences: readPreferences(),
   };
 }
 
@@ -58,7 +60,16 @@ export function patchItem(id: string, raw: unknown): PlanItem {
     if (typeof raw.action !== "string" || !ACTIONS.includes(raw.action as ItemAction)) {
       throw new AgentError("Unknown action.", 400);
     }
-    return applyItemAction(id, raw.action as ItemAction);
+    const before = getItem(id);
+    const updated = applyItemAction(id, raw.action as ItemAction);
+    // Approvals and rejections (with their reason) are what later plans learn from.
+    if (raw.action === "reject") {
+      const reason = REJECT_REASONS.includes(raw.reason as RejectReason) ? (raw.reason as RejectReason) : null;
+      recordFeedback(before, { kind: "reject", reason, note: typeof raw.note === "string" ? raw.note : null });
+    } else if (raw.action === "approve") {
+      recordFeedback(before, { kind: "approve", before: before.copy.caption });
+    }
+    return updated;
   }
 
   const item = getItem(id);
@@ -104,7 +115,17 @@ export function patchItem(id: string, raw: unknown): PlanItem {
     patch.copy = copy;
   }
 
-  return updateItem(id, patch);
+  const updated = updateItem(id, patch);
+  if (patch.copy && patch.copy.caption !== item.copy.caption) {
+    recordFeedback(item, { kind: "edit_caption", before: item.copy.caption, after: patch.copy.caption });
+  }
+  if (patch.scheduledAt && patch.scheduledAt !== item.scheduledAt) {
+    const timeZone = getPlan(item.planId)?.timezone ?? "UTC";
+    const label = (at: string) =>
+      new Date(at).toLocaleString("en-GB", { timeZone, weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+    recordFeedback(item, { kind: "edit_time", before: label(item.scheduledAt), after: label(patch.scheduledAt) });
+  }
+  return updated;
 }
 
 export async function regenerateCopy(
@@ -118,6 +139,7 @@ export async function regenerateCopy(
     throw new AgentError("Only a proposed or approved item can get new copy.", 409);
   }
   const request = captionRequest(item, note.trim().slice(0, 300) || undefined);
+  recordFeedback(item, { kind: "regenerate", note: request.note ?? null, before: item.copy.caption });
   const run = startRun("copy", `${item.format} · ${item.topicTitle}${request.note ? ` · "${request.note}"` : ""}`);
   try {
     const copy = await writeItemCopy(provider, request, run.emit(emit));

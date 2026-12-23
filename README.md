@@ -116,10 +116,18 @@ The planner can also **propose a topic** when your note or the photos point to s
      - photo counts per format (single 1, carousel 2 to 10, story 1 to 3, reel 3 to 10);
      - a photo whose themes differ from its topic's is allowed, but noted in the result so the planner can reconsider.
    - Before accepting the plan, the check flags shortfalls and the same theme back to back. The agent must fix them or explain why it kept them.
+   - It can **look at photos** with `view_photos` (up to 6 at a time, 512 px, at most 36 a plan), for example to pick the best frame of a series or order a carousel. If the model refuses images, the photos are swapped for their descriptions and the plan goes on.
+   - A **reviewer** then scores the first full draft from 1 to 10 against the page and your preferences. Below 7, its notes go back to the planner for one round of fixes. The score is shown at the end of the plan's summary.
 3. Copy is written for each item, with its photos attached (up to 4, downscaled) so the caption describes what is in them, and with up to six of your best-performing past captions as examples of your voice. Copy uses the `CAPTION_*` model settings (falling back to the planner's). If the model cannot take images, copy falls back to the photo descriptions. Copy suits the format: a caption, hashtags and alt text for feed posts; overlay lines for stories; and a caption, on-screen hook and slideshow notes for reels. Captions in the same plan are checked so that none repeat each other.
 4. Review each item. You can approve it, reject it (its photos go back to the library), edit the caption, alt text, hashtags or time, regenerate the copy with a note, or **mark it as posted** after you post it yourself. Posted items become the history the next plan balances against.
 
 A new plan replaces the current plan's proposed items. Approved and posted items are kept.
+
+**Revise this plan** changes the current plan by instruction, for example "swap Friday for a carousel". The planner starts from the proposed items, removes and adds only what the instruction needs. An item with the same photos, format and topic keeps its caption, with your edits, even if it moved to another day. The reviewer does not run on a revision: you have said what to change, and items you did not mention stay as they are. Approved and posted items are not touched.
+
+### What the planner learns from you
+
+When you reject an item, pick a reason (wrong photo, wrong topic, caption off, bad time, or other) and optionally add a note. Rejections, approvals, caption and time edits, and regenerate notes are saved. After every 5 new ones, the next plan first rewrites the learned part of `content/library/preferences.md`, between the `<!-- learned -->` markers. Anything you write outside the markers is yours and is never changed. The planner and the caption writer read the whole file, and the planner can ask for the recent feedback in detail.
 
 The plan's summary counts are written by code. The planner's own explanation is shown under it.
 

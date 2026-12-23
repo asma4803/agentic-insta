@@ -3,11 +3,14 @@ import {
   trackModelCall,
   type AIProvider,
   type ChatMessage,
+  type ContentPart,
   type ToolCall,
   type ToolSpec,
 } from "@/lib/ai/provider";
 import type { PageProfile } from "@/lib/planner/pageProfile";
 import { timeOfDay, WEEKDAYS } from "@/lib/instagram/review";
+import { photoDataUrl } from "@/lib/library/thumbnails";
+import { CRITIC_PASS_SCORE, reviewPlan, type PlanReview } from "@/lib/planner/critic";
 import { addDays, buildSlots, localDay, type Slot } from "@/lib/planner/schedule";
 import { newTopicId } from "@/lib/planner/topics";
 import { AgentError, MOODS, type CallEvent, type ImageRecord, type InstagramPage, type Mood, type ReviewGroup, type Topic } from "@/types/agent";
@@ -47,6 +50,8 @@ export interface PlannerResult {
   model: string;
   /** Topics the planner created with propose_topic; saved as drafts with the plan. */
   proposedTopics: Topic[];
+  /** The critic's last review; null when it could not run. */
+  review?: PlanReview | null;
 }
 
 export interface PlannerInput {
@@ -60,10 +65,20 @@ export interface PlannerInput {
   approved: PlanItem[];
   /** Topic ids already used by files or earlier proposals, so a new topic gets a fresh id. */
   takenTopicIds?: Set<string>;
+  /** content/library/preferences.md: the photographer's rules plus what was learned from feedback. */
+  preferences?: string;
+  /** Recent feedback, one line each, newest first, for get_feedback. */
+  recentFeedback?: string[];
+  /** Revising a plan: the photographer's instruction and the plan's proposed items, already placed. */
+  revision?: { instruction: string; items: PlannedItem[]; dropped: string[] };
 }
 
 /** At most this many new topics per plan: the note usually needs one. */
 const MAX_PROPOSED_TOPICS = 3;
+
+/** Photos per view_photos call, and in a whole plan run: enough to compare a few series. */
+const MAX_VIEW_PHOTOS = 6;
+const MAX_VIEWED_PER_PLAN = 36;
 
 interface Session extends PlannerInput {
   slots: Slot[];
@@ -71,10 +86,19 @@ interface Session extends PlannerInput {
   storyLimit: number;
   items: PlannedItem[];
   nextRef: number;
-  finishWarned: boolean;
+  /** Check messages already sent back from finish. */
+  warned: Set<string>;
   summary: string | null;
   trace: PlanTraceStep[];
   proposedTopics: Topic[];
+  /** Photo ids view_photos asked for; the loop sends them as images after the tool results. */
+  viewRequest: string[] | null;
+  viewedCount: number;
+  /** Set when the model refused an image; view_photos then says to use the descriptions. */
+  imagesUnsupported: boolean;
+  /** The critic reviews a finished plan once; a low score sends its notes back to the planner. */
+  review: PlanReview | null;
+  reviewed: boolean;
 }
 
 const TOOLS: ToolSpec[] = [
@@ -155,6 +179,24 @@ const TOOLS: ToolSpec[] = [
     },
   },
   {
+    name: "view_photos",
+    description:
+      "Look at up to 6 photos before deciding: which frame of a series is strongest, whether photos belong together, or the order of a carousel or reel. The photos arrive in the next message, each labelled with its id. Use it for real choices, not to look at every photo.",
+    parameters: {
+      type: "object",
+      properties: {
+        photoIds: { type: "array", items: { type: "string" }, description: "Up to 6 photo ids from the briefing or list_photos." },
+      },
+      required: ["photoIds"],
+    },
+  },
+  {
+    name: "get_feedback",
+    description:
+      "What the photographer did with recent plan items: rejections with their reason, caption and time edits, regenerate notes, approvals. The PREFERENCES in the briefing summarise it; use this for detail.",
+    parameters: { type: "object", properties: {}, required: [] },
+  },
+  {
     name: "remove_item",
     description: "Take an item out of the plan to change your mind. Its photos and slot become free again.",
     parameters: {
@@ -202,8 +244,10 @@ function systemPrompt(session: Session): string {
     "- A series is one moment. Do not spend its near-identical frames as separate singles; use its best frame as a single, or its best 3-6 frames as one carousel or reel, and leave the rest for later plans.",
     `- At most ${settings.postsPerWeek} feed posts in each 7-day week of the plan, never on back-to-back days while the week has room (slots next to a feed post are refused then).`,
     "- Match photos to topics by what they actually show (description and tags). Themes come from automatic tagging and can be wrong.",
+    `- Look before you choose: call view_photos (up to ${MAX_VIEW_PHOTOS} ids) to compare the frames of a series, pick a single's best frame, or check that a carousel's photos belong together and set their order. You have ${MAX_VIEWED_PER_PLAN} views in this plan; spend them on real choices.`,
     "- If the photographer's note, or a group of photos, is about something no topic covers, call propose_topic first and use the new topic.",
     "- Vary topics and moods across consecutive posts. Match each photo's mood to the topic.",
+    "- Follow the PREFERENCES in the briefing when there are any: they come from the photographer and from what they rejected or edited before.",
     "- Don't spend all strong photos in the first week; keep the schedule sustainable.",
     "- If there are not enough photos for the target, plan fewer and say so in the summary.",
     ...(session.profile.performance
@@ -337,7 +381,8 @@ function briefing(session: Session): string {
 
   const series = new Map<string, ImageRecord[]>();
   const singles: ImageRecord[] = [];
-  for (const photo of [...session.photos].sort((a, b) => (a.capturedAt ?? "~").localeCompare(b.capturedAt ?? "~") || a.id.localeCompare(b.id))) {
+  const inPlan = usedPhotoIds(session);
+  for (const photo of [...session.photos].filter((entry) => !inPlan.has(entry.id)).sort((a, b) => (a.capturedAt ?? "~").localeCompare(b.capturedAt ?? "~") || a.id.localeCompare(b.id))) {
     if (photo.seriesId) series.set(photo.seriesId, [...(series.get(photo.seriesId) ?? []), photo]);
     else singles.push(photo);
   }
@@ -349,8 +394,24 @@ function briefing(session: Session): string {
     singles.length ? ["Photos on their own:", ...singles.map((photo) => `${photoLine(photo)} | taken ${when(photo)}`)].join("\n") : "",
   ].filter(Boolean);
 
+  const revision = session.revision;
+  const currentLines = revision
+    ? revision.items.map(
+        (item) => `  ${item.ref}: ${item.slot.label} (slot ${item.slot.id}), ${item.format}, topic ${item.topic.id}, mood ${item.mood}, photos ${item.photoIds.join(", ")}`,
+      )
+    : [];
   return [
-    "Plan my posts for this window. Everything you need is below.",
+    revision
+      ? `Revise my current plan. I ask: "${revision.instruction}". Change only what this needs and keep the other items as they are: their captions are kept too. Use remove_item and add_item, then finish, and say in the summary what you changed.`
+      : "Plan my posts for this window. Everything you need is below.",
+    ...(revision
+      ? [
+          "",
+          "CURRENT PLAN (already placed; remove_item frees an item's photos and slot)",
+          ...currentLines,
+          ...(revision.dropped.length ? [`Dropped before you start, because a photo was deleted: ${revision.dropped.join("; ")}.`] : []),
+        ]
+      : []),
     "",
     "PAGE PROFILE",
     JSON.stringify(profile),
@@ -358,10 +419,13 @@ function briefing(session: Session): string {
     `POSTING SLOTS (slot id = date + "T" + time, e.g. ${session.slots[0]?.id ?? "2026-01-05T19:00"}; times in ${session.page.timezone})`,
     ...slotLines,
     "",
+    ...(session.preferences
+      ? ["PREFERENCES (the photographer's rules and what their feedback taught; follow them)", session.preferences, ""]
+      : []),
     "TOPICS",
     ...topicLines,
     "",
-    `PHOTOS (${session.photos.length} unused; photos in one series were taken minutes apart)`,
+    `PHOTOS (${session.photos.length - inPlan.size} unused; photos in one series were taken minutes apart)`,
     ...photoBlocks,
   ].join("\n");
 }
@@ -402,6 +466,65 @@ function slotHistory(session: Session, slot: Slot): { history?: string } {
       `account median ${engagement.median}`,
     ].join("; "),
   };
+}
+
+/** Queue photos for the model to look at; the loop sends them as images after the tool results. */
+function viewPhotos(session: Session, args: Record<string, unknown>): string {
+  if (session.imagesUnsupported) return "This model cannot be shown images here. Decide from the descriptions, tags and strength.";
+  const asked = Array.isArray(args.photoIds) ? [...new Set(args.photoIds.filter((id): id is string => typeof id === "string"))] : [];
+  const known = new Set(session.photos.map((photo) => photo.id));
+  const unknown = asked.filter((id) => !known.has(id));
+  const ids = asked.filter((id) => known.has(id)).slice(0, MAX_VIEW_PHOTOS);
+  const left = MAX_VIEWED_PER_PLAN - session.viewedCount;
+  if (left <= 0) return `You have looked at ${MAX_VIEWED_PER_PLAN} photos in this plan, the limit. Decide from what you have seen and the descriptions.`;
+  const shown = ids.slice(0, left);
+  if (shown.length === 0) return `No photos to show. photoIds must be ids of available photos${unknown.length ? `; unknown: ${unknown.join(", ")}` : ""}.`;
+  session.viewRequest = shown;
+  session.viewedCount += shown.length;
+  return [
+    `Showing ${shown.join(", ")} in the next message.`,
+    asked.length > shown.length ? `Not shown: ${asked.filter((id) => !shown.includes(id)).join(", ")} (unknown, or over the limit of ${MAX_VIEW_PHOTOS} per call).` : "",
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/** The message that shows the requested photos; older ones are reduced to text to keep requests small. */
+async function photoMessage(session: Session, messages: ChatMessage[]): Promise<ChatMessage | null> {
+  const ids = session.viewRequest ?? [];
+  session.viewRequest = null;
+  for (const message of messages) {
+    if (message.role === "user" && Array.isArray(message.content)) {
+      const shownIds = message.content.flatMap((part) => (part.type === "text" && part.text.startsWith("Photo ") ? [part.text.slice(6, -1)] : []));
+      message.content = `[Photos you looked at earlier: ${shownIds.join(", ")}. Not shown again.]`;
+    }
+  }
+  const parts: ContentPart[] = [{ type: "text", text: "The photos you asked to look at:" }];
+  const missing: string[] = [];
+  for (const id of ids) {
+    const photo = session.photos.find((entry) => entry.id === id)!;
+    const url = await photoDataUrl(photo);
+    if (!url) {
+      missing.push(id);
+      continue;
+    }
+    parts.push({ type: "text", text: `Photo ${id}:` }, { type: "image_url", image_url: { url } });
+  }
+  if (parts.length === 1) return { role: "user", content: `The photos could not be loaded (${missing.join(", ")}). Decide from the descriptions.` };
+  if (missing.length) parts.push({ type: "text", text: `Could not be loaded: ${missing.join(", ")}.` });
+  return { role: "user", content: parts };
+}
+
+/** Replace every image in the conversation with text, after the model refused one. */
+function dropImages(messages: ChatMessage[]): boolean {
+  let dropped = false;
+  for (const message of messages) {
+    if (message.role === "user" && Array.isArray(message.content)) {
+      message.content = "[Photos could not be shown to this model. Decide from the descriptions, tags and strength.]";
+      dropped = true;
+    }
+  }
+  return dropped;
 }
 
 function listPhotos(session: Session, args: Record<string, unknown>): string {
@@ -615,8 +738,11 @@ function finish(session: Session, args: Record<string, unknown>): string {
     }
   }
 
-  if (soft.length > 0 && !session.finishWarned) {
-    session.finishWarned = true;
+  // Each problem is reported once; a fix that causes a new one (a removed item that was not
+  // replaced, say) is reported too, so the plan is not accepted short without a word.
+  const fresh = soft.filter((line) => !session.warned.has(line));
+  if (fresh.length > 0) {
+    for (const line of fresh) session.warned.add(line);
     return `Check before finishing: ${soft.join(" ")} Call finish again when you are done.`;
   }
   session.summary = summary;
@@ -655,6 +781,12 @@ function runTool(session: Session, call: ToolCall, profile: PageProfile, emit: E
       break;
     case "list_photos":
       result = listPhotos(session, args);
+      break;
+    case "view_photos":
+      result = viewPhotos(session, args);
+      break;
+    case "get_feedback":
+      result = session.recentFeedback?.length ? session.recentFeedback.join("\n") : "No feedback yet: no plan item has been approved, rejected or edited.";
       break;
     case "list_topics":
       result = JSON.stringify(
@@ -723,14 +855,20 @@ export async function runPlanner(
     slots,
     feedTarget: Math.max(1, Math.round(input.settings.weeks * input.settings.postsPerWeek)),
     storyLimit: input.settings.formats.includes("story") ? input.settings.weeks * 2 : 0,
-    items: [],
-    nextRef: 1,
-    finishWarned: false,
+    // A revision starts from the current items; new ones get fresh refs.
+    items: [...(input.revision?.items ?? [])],
+    nextRef: (input.revision?.items.length ?? 0) + 1,
+    warned: new Set(),
     summary: null,
     trace: [],
     // A copy: proposed topics are added to this session only.
     topics: [...input.topics],
     proposedTopics: [],
+    viewRequest: null,
+    viewedCount: 0,
+    imagesUnsupported: false,
+    review: null,
+    reviewed: false,
   };
 
   const messages: ChatMessage[] = [
@@ -750,6 +888,11 @@ export async function runPlanner(
         () => provider.chatWithTools({ messages, tools: TOOLS }),
       );
     } catch (error) {
+      // A model that cannot take images answers 400-class errors: continue without them.
+      if (error instanceof AIProviderError && [400, 413, 415, 422].includes(error.status ?? 0) && dropImages(messages)) {
+        session.imagesUnsupported = true;
+        continue;
+      }
       // A missing key will not fix itself; a flaky turn usually does.
       if (!(error instanceof AIProviderError) || error.kind === "missing_key") throw error;
       failures += 1;
@@ -766,7 +909,7 @@ export async function runPlanner(
       if (completion.content) messages.push({ role: "assistant", content: completion.content });
       messages.push({
         role: "user",
-        content: session.finishWarned
+        content: session.warned.size > 0
           ? "Fix what the check reported with add_item or remove_item, or call finish again with a summary that explains why you kept it."
           : "Use the tools to build the plan, then call finish.",
       });
@@ -781,6 +924,42 @@ export async function runPlanner(
     for (const call of calls) {
       messages.push({ role: "tool", tool_call_id: call.id, content: runTool(session, call, input.profile, emit) });
     }
+    if (session.viewRequest) {
+      const shown = await photoMessage(session, messages);
+      if (shown) messages.push(shown);
+    }
+    if (session.summary !== null && !session.reviewed && !session.revision) {
+      // The rules passed; now a separate call judges the plan as a whole, once. Not for a
+      // revision: there the photographer has said what to change, and a review of the whole
+      // plan would change items they asked to keep.
+      session.reviewed = true;
+      const used = usedPhotoIds(session);
+      session.review = await reviewPlan(
+        provider,
+        {
+          page: session.page,
+          preferences: session.preferences,
+          items: session.items,
+          photos: session.photos,
+          unusedPhotos: session.photos.filter((photo) => !used.has(photo.id)).length,
+        },
+        emit,
+      );
+      const review = session.review;
+      if (review) session.trace.push({ tool: "review", summary: `Critic score ${review.score}/10${review.notes.length ? `: ${review.notes.join(" ")}` : ""}` });
+      if (review && review.score < CRITIC_PASS_SCORE && review.notes.length > 0) {
+        session.summary = null;
+        messages.push({
+          role: "user",
+          content: [
+            `A reviewer scored this plan ${review.score}/10. Their notes:`,
+            ...review.notes.map((note) => `- ${note}`),
+            "Fix what you agree with using view_photos, remove_item and add_item, then call finish again. If you disagree with a note, call finish and say why in the summary.",
+          ].join("\n"),
+        });
+        continue;
+      }
+    }
     if (session.summary !== null) {
       return {
         items: session.items,
@@ -788,6 +967,7 @@ export async function runPlanner(
         trace: session.trace,
         model: modelName,
         proposedTopics: session.proposedTopics.filter((topic) => session.items.some((item) => item.topic.id === topic.id)),
+        review: session.review,
       };
     }
   }
@@ -801,6 +981,7 @@ export async function runPlanner(
       trace: session.trace,
       model: modelName,
       proposedTopics: session.proposedTopics.filter((topic) => session.items.some((item) => item.topic.id === topic.id)),
+      review: session.review,
     };
   }
   throw new AgentError("The planner could not build a plan. Please try again.", 502);

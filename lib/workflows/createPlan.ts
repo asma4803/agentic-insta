@@ -4,11 +4,14 @@ import { forgetDeletedPhotos, loadImages, loadInstagramPage } from "@/lib/librar
 import { runPlanner, type PlannedItem } from "@/lib/planner/agent";
 import { emptyCopy, writeItemCopy } from "@/lib/planner/captions";
 import { buildPageProfile } from "@/lib/planner/pageProfile";
+import { describeFeedback, learnPreferences, listFeedback, readPreferences } from "@/lib/planner/feedback";
 import { syncTopicDocument } from "@/lib/planner/topicDocument";
-import { allTopicIds, loadPlanningTopics, saveProposedTopics } from "@/lib/planner/topics";
+import { allTopicIds, findTopic, loadPlanningTopics, saveProposedTopics } from "@/lib/planner/topics";
 import { usedCaptions, voiceExamples } from "@/lib/planner/voice";
-import { addDays, isValidDay, localDay } from "@/lib/planner/schedule";
+import { addDays, isValidDay, localDay, localTime, slotLabel } from "@/lib/planner/schedule";
 import {
+  getLatestPlan,
+  getPlan,
   itemLockOwner,
   listApprovedItems,
   retireProposedItems,
@@ -16,8 +19,8 @@ import {
   type NewPlanItem,
 } from "@/lib/planner/store";
 import { startRun } from "@/lib/runs/store";
-import { AgentError, CAPTION_STYLES, type CallEvent, type CaptionStyle, type ImageRecord, type InstagramPage } from "@/types/agent";
-import { FEED_FORMATS, PLAN_FORMATS, type Plan, type PlanFormat, type PlanSettings } from "@/types/plan";
+import { AgentError, CAPTION_STYLES, type CallEvent, type CaptionStyle, type ImageRecord, type InstagramPage, type Topic } from "@/types/agent";
+import { FEED_FORMATS, PLAN_FORMATS, type ItemCopy, type Plan, type PlanFormat, type PlanItem, type PlanSettings } from "@/types/plan";
 
 export function validatePlanSettings(raw: unknown, timeZone: string): PlanSettings {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
@@ -77,7 +80,7 @@ function factualSummary(
     `${feed.length} feed post${feed.length === 1 ? "" : "s"} (${perWeek.map((n, week) => `week ${week + 1}: ${n}`).join(", ")})` +
       (items.length > feed.length ? ` and ${items.length - feed.length} stor${items.length - feed.length === 1 ? "y" : "ies"}` : "") +
       ".",
-    `Formats: ${tally(items.map((item) => item.format))}. Themes: ${tally(items.map((item) => item.topic.theme || "no theme"))}.`,
+    `Formats: ${tally(items.map((item) => item.format))}. Topics: ${tally(items.map((item) => item.topic.theme || item.topic.title))}.`,
     `Uses ${used} of ${availablePhotos} available photo${availablePhotos === 1 ? "" : "s"}.`,
   ].join(" ");
 }
@@ -107,6 +110,12 @@ export async function writeCopyForItems(
     voiceExamples?: string[];
     /** Captions of approved and posted items, so the photographer's lines are not used twice. */
     usedCaptions?: string[];
+    preferences?: string;
+    /**
+     * Copy of the items a revision started from, by copyKey: an item with the same format, topic
+     * and photos keeps its copy (and the photographer's edits to it), even if it moved to another day.
+     */
+    keepCopy?: Map<string, ItemCopy>;
   },
   emit: (event: CallEvent) => void,
 ): Promise<NewPlanItem[]> {
@@ -114,29 +123,35 @@ export async function writeCopyForItems(
   const items: NewPlanItem[] = [];
   for (const item of planned) {
     const photos = item.photoIds.map((id) => photosById.get(id)!);
-    let copy;
-    try {
-      copy = await writeItemCopy(
-        provider,
-        {
-          page,
-          format: item.format,
-          topic: item.topic,
-          mood: item.mood,
-          style: settings.style,
-          photos,
-          note: settings.note,
-          otherCaptions: items.map((done) => done.copy.caption).filter(Boolean),
-          usedCaptions: context.usedCaptions,
-          voiceExamples: context.voiceExamples,
-        },
-        emit,
-      );
-    } catch (error) {
-      if (error instanceof AIProviderError && error.kind === "missing_key") throw error;
-      if (!(error instanceof AIProviderError)) console.error("[plan] Copy failed for an item:", error);
-      const reason = error instanceof AIProviderError ? error.message : "An unexpected error occurred.";
-      copy = emptyCopy(photos, `Copy could not be written: ${reason} Use Regenerate copy to try again.`);
+    const key = copyKey(item.format, item.topic.id, item.photoIds);
+    let copy = context.keepCopy?.get(key);
+    // Each kept copy is used once, so two identical items cannot share a caption.
+    context.keepCopy?.delete(key);
+    if (!copy) {
+      try {
+        copy = await writeItemCopy(
+          provider,
+          {
+            page,
+            format: item.format,
+            topic: item.topic,
+            mood: item.mood,
+            style: settings.style,
+            photos,
+            note: settings.note,
+            otherCaptions: items.map((done) => done.copy.caption).filter(Boolean),
+            usedCaptions: context.usedCaptions,
+            preferences: context.preferences,
+            voiceExamples: context.voiceExamples,
+          },
+          emit,
+        );
+      } catch (error) {
+        if (error instanceof AIProviderError && error.kind === "missing_key") throw error;
+        if (!(error instanceof AIProviderError)) console.error("[plan] Copy failed for an item:", error);
+        const reason = error instanceof AIProviderError ? error.message : "An unexpected error occurred.";
+        copy = emptyCopy(photos, `Copy could not be written: ${reason} Use Regenerate copy to try again.`);
+      }
     }
     items.push({
       scheduledAt: item.slot.at,
@@ -161,6 +176,98 @@ export async function createPlan(
 ): Promise<Plan> {
   const page = loadInstagramPage();
   const settings = validatePlanSettings(rawSettings, page.timezone);
+  return buildPlan(
+    page,
+    settings,
+    `${settings.weeks} week${settings.weeks === 1 ? "" : "s"} from ${settings.startDate}, ${settings.postsPerWeek} per week, ${settings.style}`,
+    null,
+    forward,
+    provider,
+  );
+}
+
+/**
+ * Revise the current plan by instruction, e.g. "swap Wednesday for the flower carousel". The
+ * planner starts from the plan's proposed items, changes what the instruction needs, and the
+ * items it leaves alone keep their copy. Approved and posted items are never touched.
+ */
+export async function revisePlan(
+  planId: string,
+  rawInstruction: unknown,
+  forward: (event: CallEvent) => void,
+  provider: AIProvider = getAIProvider(),
+): Promise<Plan> {
+  const instruction = typeof rawInstruction === "string" ? rawInstruction.replace(/\s+/g, " ").trim() : "";
+  if (instruction.length < 3 || instruction.length > 500) {
+    throw new AgentError("Say what to change, in 3 to 500 characters.", 400);
+  }
+  const plan = getPlan(planId);
+  if (!plan || getLatestPlan()?.id !== planId) throw new AgentError("That plan is no longer the current plan.", 404);
+  const current = plan.items.filter((item) => item.status === "proposed");
+  if (current.length === 0) {
+    throw new AgentError("Nothing to revise: every item is approved, posted or rejected. Make a new plan instead.", 409);
+  }
+  const page = loadInstagramPage();
+  const today = localDay(new Date(), page.timezone);
+  const settings: PlanSettings = { ...plan.settings, startDate: plan.settings.startDate < today ? today : plan.settings.startDate };
+  return buildPlan(page, settings, `Revise: "${instruction}"`, { instruction, items: current }, forward, provider);
+}
+
+/** The current plan's proposed items as the planner's own, so it can keep, move or replace them. */
+/** What an item's copy depends on: the format, the topic and the set of photos, not the day. */
+export function copyKey(format: string, topicId: string, photoIds: string[]): string {
+  return `${format}|${topicId}|${[...photoIds].sort().join(",")}`;
+}
+
+function toPlannedItems(items: PlanItem[], photos: ImageRecord[], topics: Topic[], timeZone: string): {
+  planned: PlannedItem[];
+  copyByKey: Map<string, ItemCopy>;
+  dropped: string[];
+} {
+  const photoIds = new Set(photos.map((photo) => photo.id));
+  const planned: PlannedItem[] = [];
+  const copyByKey = new Map<string, ItemCopy>();
+  const dropped: string[] = [];
+  for (const item of [...items].sort((a, b) => a.scheduledAt.localeCompare(b.scheduledAt))) {
+    const at = new Date(item.scheduledAt);
+    const day = localDay(at, timeZone);
+    const time = localTime(at, timeZone);
+    if (!item.imageIds.every((id) => photoIds.has(id))) {
+      dropped.push(`${slotLabel(day, time)} (a photo was deleted)`);
+      continue;
+    }
+    const ref = `item-${planned.length + 1}`;
+    planned.push({
+      ref,
+      slot: { id: `${day}T${time}`, at: item.scheduledAt, day, label: slotLabel(day, time) },
+      format: item.format,
+      photoIds: item.imageIds,
+      topic: findTopic(item.topicId) ?? topics.find((topic) => topic.id === item.topicId) ?? {
+        id: item.topicId,
+        title: item.topicTitle,
+        theme: "",
+        idea: item.topicTitle,
+        moods: [item.mood],
+        hooks: [],
+        avoid: [],
+      },
+      mood: item.mood,
+      reasoning: item.reasoning,
+      confidence: item.confidence,
+    });
+    copyByKey.set(copyKey(item.format, item.topicId, item.imageIds), item.copy);
+  }
+  return { planned, copyByKey, dropped };
+}
+
+async function buildPlan(
+  page: InstagramPage,
+  settings: PlanSettings,
+  runLabel: string,
+  revision: { instruction: string; items: PlanItem[] } | null,
+  forward: (event: CallEvent) => void,
+  provider: AIProvider,
+): Promise<Plan> {
   // A photo deleted from content/library/images/files is never planned.
   forgetDeletedPhotos();
   const replaceable = replaceableOwners();
@@ -175,19 +282,41 @@ export async function createPlan(
     throw new AgentError("There are no unused photos to plan with. Ingest new photos first.", 409);
   }
 
-  const run = startRun(
-    "plan",
-    `${settings.weeks} week${settings.weeks === 1 ? "" : "s"} from ${settings.startDate}, ${settings.postsPerWeek} per week, ${settings.style}`,
-  );
+  const run = startRun("plan", runLabel);
   const emit = run.emit(forward);
   try {
     // The agent's first step: bring the topics from content/library/topics.md up to date.
     const topicDocument = await syncTopicDocument(provider, page, emit);
+    // Then learn from what the photographer did with earlier items, when there is enough new feedback.
+    const learned = await learnPreferences(provider, emit);
+    const preferences = readPreferences();
     const topics = loadPlanningTopics();
     const profile = buildPageProfile(page, topics);
     if (topicDocument.note) profile.dataNotes.push(topicDocument.note);
+    if (learned.note) profile.dataNotes.push(learned.note);
+    const current = revision ? toPlannedItems(revision.items, photos, topics, page.timezone) : null;
+
     const result = await runPlanner(
-      { page, profile, settings, topics, photos, approved: listApprovedItems(), takenTopicIds: allTopicIds() },
+      {
+        page,
+        profile,
+        settings,
+        topics,
+        photos,
+        approved: listApprovedItems(),
+        takenTopicIds: allTopicIds(),
+        preferences,
+        recentFeedback: listFeedback(30).map(describeFeedback),
+        ...(revision && current
+          ? {
+              revision: {
+                instruction: revision.instruction,
+                items: current.planned,
+                dropped: current.dropped,
+              },
+            }
+          : {}),
+      },
       provider,
       emit,
     );
@@ -195,7 +324,15 @@ export async function createPlan(
     const items = await writeCopyForItems(
       provider,
       result.items,
-      { page, settings, photosById: new Map(photos.map((photo) => [photo.id, photo])), voiceExamples: voiceExamples(), usedCaptions: usedCaptions() },
+      {
+        page,
+        settings,
+        photosById: new Map(photos.map((photo) => [photo.id, photo])),
+        voiceExamples: voiceExamples(),
+        usedCaptions: usedCaptions(),
+        preferences,
+        keepCopy: current?.copyByKey,
+      },
       emit,
     );
 
@@ -205,7 +342,11 @@ export async function createPlan(
       const saved = savePlan({
         settings,
         timezone: page.timezone,
-        summary: factualSummary(result.items, photos.length, settings) + (result.summary ? `\n\nPlanner's note: ${result.summary}` : ""),
+        summary:
+          (revision ? `Revised: "${revision.instruction}"\n\n` : "") +
+          factualSummary(result.items, photos.length, settings) +
+          (result.summary ? `\n\nPlanner's note: ${result.summary}` : "") +
+          (result.review ? `\n\nReviewer: ${result.review.score}/10 on the first full draft.` : ""),
         dataNotes: profile.dataNotes,
         model: result.model,
         trace: result.trace,

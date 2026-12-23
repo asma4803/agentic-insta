@@ -16,8 +16,8 @@ The review made 16 recommendations, which are numbered below as in the review. T
 |---|---|---|---|---|
 | 1 | Foundations | 7, 8, 13, 5 | A plan survives a 429 or a timeout; every run is logged; tests pass | Done (`cead41f`) |
 | 2 | Truthful inputs | 1, 2, 3, 9 | Flower photos form a series; captions match their photos | Done (`9e498c5`) |
-| 3 | Your own material | A, B (added) | HEIC photos in `content/inbox/` and your `topics.md` feed a plan, with no extra steps | Implemented; exit check needs your photos |
-| 4 | Judgement | 4, 6, 10, 12 | Under 30% of items rejected across 3 plans (baseline: 62%, 8 of 13) | Not started |
+| 3 | Your own material | A, B (added) | HEIC photos in `content/inbox/` and your `topics.md` feed a plan, with no extra steps | Done (`12b6f37`) |
+| 4 | Judgement | 4, 6, 10, 12 | Under 30% of items rejected across 3 plans (baseline: 62%, 8 of 13) | Implemented; exit check needs 3 real plans |
 | 5 | Measure | 11, 14, 15, 16 | The next plan cites posted results against your median | Not started |
 
 ---
@@ -90,7 +90,7 @@ The aim is to give the agent inputs that describe your photos and your voice. Th
 
 ---
 
-## Phase 3: Your own material (implemented)
+## Phase 3: Your own material (done)
 
 The aim is to let the planner work from the material you actually have: photos straight from the phone in HEIC, and one Markdown document describing your topics. Judgement (Phase 4) needs 3 real plans made from real photos, so this phase comes first.
 
@@ -155,7 +155,7 @@ Everything stays local. Photos go into one folder, `content/inbox/`, and ingest 
 
 ---
 
-## Phase 4: Judgement (next)
+## Phase 4: Judgement (implemented)
 
 The aim is to let the agent judge photos and plans, and learn from your decisions.
 
@@ -180,6 +180,12 @@ The aim is to let the agent judge photos and plans, and learn from your decision
 - **Change:** add a "Revise plan" box, for example "swap Wednesday for the flower carousel". It restarts the agent with the current items loaded, plus a `remove_item` tool, through `POST /api/plans/[id]/revise`. Approved items are kept. Add a 3-column feed preview of the plan above your recent posts.
 
 **Exit check:** fewer than 30% of items rejected across 3 plans.
+
+**What was built:**
+- `view_photos` sends thumbnails in the next user message, since the model takes images there and not in tool results. Older images are replaced by text to keep the request small, and a refusal (400, 413, 415, 422) swaps all images for descriptions. The per-series curator call was not needed.
+- The `item_feedback` table, reject reasons in the item card, `content/library/preferences.md` with a learned section the model rewrites every 5 feedback rows, and the `get_feedback` tool.
+- `reviewPlan()` in `lib/planner/critic.ts`: a score from 1 to 10 with up to 4 notes; below 7, one round of fixes. It does not run on a revision, where it changed items the photographer had asked to keep.
+- `POST /api/plans/[id]/revise` and a "Revise this plan" box. The 3-column feed preview is not built yet.
 
 ---
 

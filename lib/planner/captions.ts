@@ -1,8 +1,5 @@
-import { existsSync, readFileSync } from "fs";
-import sharp from "sharp";
-
 import { AIProviderError, trackModelCall, type AIProvider } from "@/lib/ai/provider";
-import { resolveImageFile } from "@/lib/library/content";
+import { photoDataUrl } from "@/lib/library/thumbnails";
 import { parseJsonObject } from "@/lib/validation";
 import type { CallEvent, CaptionStyle, ImageRecord, InstagramPage, Mood, Topic } from "@/types/agent";
 import type { ItemCopy, PlanFormat, SlideCopy } from "@/types/plan";
@@ -53,6 +50,8 @@ export interface CaptionRequest {
   usedCaptions?: string[];
   /** Captions the photographer wrote that did well, to match the page's voice. */
   voiceExamples?: string[];
+  /** content/library/preferences.md, read before each plan. */
+  preferences?: string;
 }
 
 /** At most this many photos are shown to the caption model; the rest are described in text. */
@@ -65,14 +64,8 @@ let imagesUnsupported = false;
 export async function photoDataUrls(photos: ImageRecord[]): Promise<string[]> {
   const urls: string[] = [];
   for (const photo of photos.slice(0, MAX_CAPTION_IMAGES)) {
-    try {
-      const file = resolveImageFile(photo);
-      if (!existsSync(file)) continue;
-      const bytes = await sharp(readFileSync(file)).resize(512, 512, { fit: "inside" }).jpeg({ quality: 80 }).toBuffer();
-      urls.push(`data:image/jpeg;base64,${bytes.toString("base64")}`);
-    } catch {
-      // An unreadable file is described in text instead.
-    }
+    const url = await photoDataUrl(photo);
+    if (url) urls.push(url);
   }
   return urls;
 }
@@ -161,6 +154,7 @@ function buildPrompt(request: CaptionRequest, previousIssues: string[], imageCou
     "No hashtags inside caption or slide text. At most 3 emojis. Avoid clichés such as: " +
       BANNED_PHRASES.slice(0, 5).map((phrase) => `"${phrase}"`).join(", ") + ".",
     request.format === "story" ? "" : "Return 3 to 6 hashtags, specific to the photo and topic.",
+    request.preferences ? `The photographer's preferences (follow the ones about captions):\n${request.preferences}` : "",
     request.note ? `Request from the photographer: ${request.note}` : "",
     request.voiceExamples?.length
       ? `Captions the photographer wrote that readers liked. Match their voice, length, and rhythm; never copy them:\n${request.voiceExamples.map((example) => `- ${example}`).join("\n")}`

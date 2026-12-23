@@ -67,6 +67,14 @@ function fullText(item: PlanItem): string {
   return [item.copy.caption, tags].filter(Boolean).join("\n\n");
 }
 
+const REJECT_CHOICES: Array<[string, string]> = [
+  ["photo", "Wrong photo"],
+  ["topic", "Wrong topic"],
+  ["caption", "Caption off"],
+  ["time", "Bad time"],
+  ["other", "Other"],
+];
+
 export function PlanItemCard({ item, timeZone, onChange, onPhotosChanged }: PlanItemCardProps) {
   const [caption, setCaption] = useState(item.copy.caption);
   const [hashtags, setHashtags] = useState(item.copy.hashtags.join(" "));
@@ -76,6 +84,8 @@ export function PlanItemCard({ item, timeZone, onChange, onPhotosChanged }: Plan
   const [when, setWhen] = useState(() => localParts(item.scheduledAt, timeZone));
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState<string | null>(null);
+  const [rejecting, setRejecting] = useState(false);
+  const [rejectNote, setRejectNote] = useState("");
   const [error, setError] = useState<string | null>(null);
 
   // Reset the form whenever the server sends a new version of the item.
@@ -118,8 +128,14 @@ export function PlanItemCard({ item, timeZone, onChange, onPhotosChanged }: Plan
     }
   }
 
-  const act = (action: string) =>
-    send(action, `/api/plans/items/${item.id}`, { method: "PATCH", body: JSON.stringify({ action }) }, true);
+  const act = (action: string, extra: Record<string, string> = {}) =>
+    send(action, `/api/plans/items/${item.id}`, { method: "PATCH", body: JSON.stringify({ action, ...extra }) }, true);
+
+  async function reject(reason: string) {
+    await act("reject", { reason, ...(rejectNote.trim() ? { note: rejectNote.trim() } : {}) });
+    setRejecting(false);
+    setRejectNote("");
+  }
 
   function save() {
     const body: Record<string, unknown> = {
@@ -285,8 +301,8 @@ export function PlanItemCard({ item, timeZone, onChange, onPhotosChanged }: Plan
               {busy === "posted" ? "Saving…" : "Mark as posted"}
             </button>
           ) : null}
-          {editable ? (
-            <button type="button" className={quietButton} disabled={busy !== null} onClick={() => void act("reject")}>
+          {editable && !rejecting ? (
+            <button type="button" className={quietButton} disabled={busy !== null} onClick={() => setRejecting(true)}>
               Reject and free photos
             </button>
           ) : null}
@@ -296,6 +312,28 @@ export function PlanItemCard({ item, timeZone, onChange, onPhotosChanged }: Plan
             </button>
           ) : null}
         </div>
+        {editable && rejecting ? (
+          <div className="space-y-3 rounded border border-[var(--line)] p-3">
+            <p className="text-sm text-[var(--ink-soft)]">What was wrong? Later plans learn from this.</p>
+            <div className="flex flex-wrap gap-2">
+              {REJECT_CHOICES.map(([reason, label]) => (
+                <button key={reason} type="button" className={outlineButton} disabled={busy !== null} onClick={() => void reject(reason)}>
+                  {busy === "reject" ? "Rejecting…" : label}
+                </button>
+              ))}
+              <button type="button" className={quietButton} disabled={busy !== null} onClick={() => setRejecting(false)}>
+                Cancel
+              </button>
+            </div>
+            <input
+              value={rejectNote}
+              onChange={(event) => setRejectNote(event.target.value)}
+              placeholder="Optional note, e.g. too many flower posts"
+              maxLength={300}
+              className={`${inputClass} max-w-sm`}
+            />
+          </div>
+        ) : null}
         {dirty && item.status === "proposed" ? (
           <p className="text-xs text-[var(--muted)]">Save your edits before approving.</p>
         ) : null}

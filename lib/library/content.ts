@@ -13,6 +13,8 @@ const CONTENT_ROOT = path.join(process.cwd(), "content");
 const PAGE_PATH = path.join(CONTENT_ROOT, "page", "instagram.json");
 /** The photographer's own notes on what to post; the agent reads it before each plan. */
 export const TOPICS_FILE = path.join(CONTENT_ROOT, "library", "topics.md");
+/** What every plan should follow: the photographer's own notes plus a section learned from feedback. */
+export const PREFERENCES_FILE = path.join(CONTENT_ROOT, "library", "preferences.md");
 const IMAGES_DIR = path.join(CONTENT_ROOT, "library", "images");
 export const FILES_DIR = path.join(IMAGES_DIR, "files");
 export const INBOX_DIR = path.join(CONTENT_ROOT, "inbox");

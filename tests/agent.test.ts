@@ -189,4 +189,22 @@ describe("briefing and topics", () => {
     const assistant = seen[1]!.find((message) => message.role === "assistant")!;
     expect(assistant.content).toBe("Placing the first post.");
   });
+  it("reports a shortfall that a fix created, even after an earlier check", async () => {
+    const { provider } = scriptedProvider({
+      turns: [
+        { calls: [add(0, ["p1"], "morning"), add(2, ["p3"], "morning"), add(4, ["p2"], "walk")] },
+        // Back to back with the same topic: warned once.
+        { calls: [{ name: "finish", args: { summary: "Mornings and a walk." } }] },
+        // The fix removes an item, the replacement is refused, and finish comes in the same turn.
+        { calls: [{ name: "remove_item", args: { item: "item-2" } }, add(4, ["p1"], "morning"), { name: "finish", args: { summary: "Varied." } }] },
+        { calls: [{ name: "finish", args: { summary: "Two posts: only two photos fit these topics." } }] },
+      ],
+    });
+    const result = await runPlanner(input, provider, () => {});
+    const checks = result.trace.filter((step) => step.summary.startsWith("Check before finishing")).map((step) => step.summary);
+    expect(checks).toHaveLength(2);
+    expect(checks[1]).toContain("The plan has 2 of 3 feed posts");
+    expect(result.items).toHaveLength(2);
+    expect(result.summary).toContain("only two photos");
+  });
 });
