@@ -35,3 +35,17 @@ export function voiceExamples(limit = 6, now = new Date()): string[] {
   }
   return examples;
 }
+
+/**
+ * Captions already used: every caption on the Instagram page (from the last sync) and every
+ * approved or posted plan item. A line of the photographer's that opens one of these is not
+ * offered for a new caption.
+ */
+export function usedCaptions(): string[] {
+  const db = getDb();
+  const fromInstagram = db.prepare("SELECT caption FROM ig_media WHERE caption != ''").all() as Array<{ caption: string }>;
+  const fromPlans = db
+    .prepare("SELECT json_extract(copy, '$.caption') AS caption FROM plan_items WHERE status IN ('approved', 'posted')")
+    .all() as Array<{ caption: string | null }>;
+  return [...fromInstagram, ...fromPlans].map((row) => row.caption ?? "").filter(Boolean);
+}

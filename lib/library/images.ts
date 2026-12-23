@@ -393,3 +393,30 @@ export function tagCounts(): { untagged: number; series: number } {
     .get() as { untagged: number | null; series: number };
   return { untagged: row.untagged ?? 0, series: row.series };
 }
+
+/**
+ * Photos whose file was deleted from the library folder. One that is unused, or held only by a
+ * proposed plan item, is removed from the library so it is never planned again. One in an
+ * approved or posted item is kept as history. Returns the ids removed.
+ */
+export function forgetPhotosWithoutFiles(fileExists: (image: { id: string; file: string }) => boolean): string[] {
+  const db = getDb();
+  const rows = db
+    .prepare(
+      `SELECT i.id, i.file FROM images i
+       LEFT JOIN plan_items p ON i.locked_by = 'plan-item:' || p.id
+       WHERE i.status = 'available' OR (i.status = 'locked' AND p.status = 'proposed')`,
+    )
+    .all() as Array<{ id: string; file: string }>;
+  const gone = rows.filter((row) => !fileExists(row)).map((row) => row.id);
+  if (gone.length === 0) return [];
+  transaction(db, () => {
+    const remove = db.prepare("DELETE FROM images WHERE id = ?");
+    const unmatch = db.prepare("DELETE FROM ig_media_images WHERE image_id = ?");
+    for (const id of gone) {
+      unmatch.run(id);
+      remove.run(id);
+    }
+  });
+  return gone;
+}

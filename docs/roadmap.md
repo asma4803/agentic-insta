@@ -15,8 +15,8 @@ The review made 16 recommendations, which are numbered below as in the review. T
 | Phase | Theme | Recommendations | Exit check | Status |
 |---|---|---|---|---|
 | 1 | Foundations | 7, 8, 13, 5 | A plan survives a 429 or a timeout; every run is logged; tests pass | Done (`cead41f`) |
-| 2 | Truthful inputs | 1, 2, 3, 9 | Flower photos form a series; captions match their photos | Implemented |
-| 3 | Your own material | A, B (added) | HEIC photos in `content/inbox/` and your `topics.md` feed a plan, with no extra steps | Not started |
+| 2 | Truthful inputs | 1, 2, 3, 9 | Flower photos form a series; captions match their photos | Done (`9e498c5`) |
+| 3 | Your own material | A, B (added) | HEIC photos in `content/inbox/` and your `topics.md` feed a plan, with no extra steps | Implemented; exit check needs your photos |
 | 4 | Judgement | 4, 6, 10, 12 | Under 30% of items rejected across 3 plans (baseline: 62%, 8 of 13) | Not started |
 | 5 | Measure | 11, 14, 15, 16 | The next plan cites posted results against your median | Not started |
 
@@ -48,7 +48,7 @@ The aim is to make runs reliable and visible, so that later changes can be measu
 
 ---
 
-## Phase 2: Truthful inputs (implemented)
+## Phase 2: Truthful inputs (done)
 
 The aim is to give the agent inputs that describe your photos and your voice. This phase fixes the main cause of the poor plans.
 
@@ -90,7 +90,7 @@ The aim is to give the agent inputs that describe your photos and your voice. Th
 
 ---
 
-## Phase 3: Your own material (next)
+## Phase 3: Your own material (implemented)
 
 The aim is to let the planner work from the material you actually have: photos straight from the phone in HEIC, and one Markdown document describing your topics. Judgement (Phase 4) needs 3 real plans made from real photos, so this phase comes first.
 
@@ -129,6 +129,8 @@ Everything stays local. Photos go into one folder, `content/inbox/`, and ingest 
   - The extracted topics are saved in the existing `topics` table with the source "document". Then planning goes on as usual. The extraction step is logged in that plan's run history.
   - If the file has not changed, nothing is extracted and the saved topics are used.
   - The per-topic files in `content/library/topics/` are no longer read.
+  - **Your lines are the captions** (added 2026-12-22). Lines in the file are kept only if they appear word for word, up to 20 per topic. A caption opens with one unused line exactly as written, plus at most one short sentence from the model. Lines already used on Instagram, in approved or posted items, or earlier in the same plan are not offered again.
+  - The read quotes every line back, so it gets a 10-minute time limit; the other calls keep theirs.
 - **When the file changes:**
   - A topic's id comes from its title, so editing a topic updates it in place instead of creating a duplicate.
   - A topic that is no longer in the file stops being offered to the planner.
@@ -153,7 +155,7 @@ Everything stays local. Photos go into one folder, `content/inbox/`, and ingest 
 
 ---
 
-## Phase 4: Judgement
+## Phase 4: Judgement (next)
 
 The aim is to let the agent judge photos and plans, and learn from your decisions.
 

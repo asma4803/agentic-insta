@@ -3,7 +3,7 @@ import path from "path";
 import sharp from "sharp";
 
 import { AIProviderError, getAIProvider, trackModelCall, type AIProvider } from "@/lib/ai/provider";
-import { FILES_DIR, INBOX_DIR, loadInstagramPage, resolveImageFile } from "@/lib/library/content";
+import { FILES_DIR, forgetDeletedPhotos, INBOX_DIR, loadInstagramPage, resolveImageFile } from "@/lib/library/content";
 import {
   findByHash,
   findNearDuplicate,
@@ -20,6 +20,7 @@ import {
   uniqueImageId,
 } from "@/lib/library/images";
 import { captureTimeFromName, exifCaptureTime } from "@/lib/library/exif";
+import { decodeHeic, isHeic } from "@/lib/library/heic";
 import { groupSeries } from "@/lib/library/series";
 import {
   dHash,
@@ -43,9 +44,9 @@ const PROCESSED_DIR = path.join(INBOX_DIR, "processed");
 const DUPLICATES_DIR = path.join(INBOX_DIR, "duplicates");
 const REJECTED_DIR = path.join(INBOX_DIR, "rejected");
 
-const READABLE = /\.(jpe?g|png|webp|avif|tiff?|gif)$/i;
-/** Listed so the person gets a clear message instead of silence. */
-const UNSUPPORTED = /\.(heic|heif|dng|cr2|cr3|nef|arw|raf|orf|rw2)$/i;
+const READABLE = /\.(jpe?g|png|webp|avif|tiff?|gif|heic|heif)$/i;
+/** Camera RAW files: listed so the person gets a clear message instead of silence. */
+const UNSUPPORTED = /\.(dng|cr2|cr3|nef|arw|raf|orf|rw2)$/i;
 
 const globalForIngest = globalThis as typeof globalThis & { __ingestRunning?: boolean };
 
@@ -59,6 +60,7 @@ function pendingInboxFiles(): string[] {
 }
 
 export function libraryStats(): LibraryStats {
+  forgetDeletedPhotos();
   return { images: imageStatusCounts(), inboxPending: pendingInboxFiles().length, ...tagCounts() };
 }
 
@@ -123,7 +125,7 @@ async function ingestOne(
     return {
       file: name,
       status: "failed",
-      reason: "This format cannot be read here. Export it as JPEG and drop it in the inbox again.",
+      reason: "Camera RAW files cannot be read here. Export it as JPEG or HEIC and drop it in the inbox again.",
     };
   }
 
@@ -135,9 +137,18 @@ async function ingestOne(
     return { file: name, status: "duplicate", duplicateOf: exact, reason: "Same file is already in the library." };
   }
 
+  // HEIC is decoded once into a lossless copy; everything below works from that.
+  // The original is still read for its capture time.
+  let source: Buffer = original;
+  const decodeNotes: string[] = [];
   let normalized: Awaited<ReturnType<typeof normalizeForInstagram>>;
   try {
-    normalized = await normalizeForInstagram(original);
+    if (isHeic(original)) {
+      const decoded = await decodeHeic(original);
+      source = decoded.bytes;
+      decodeNotes.push(...decoded.notes);
+    }
+    normalized = await normalizeForInstagram(source);
   } catch (error) {
     if (error instanceof ImageRejectedError) {
       moveOriginal(name, REJECTED_DIR);
@@ -177,7 +188,7 @@ async function ingestOne(
       sourceSha256,
       sha256: sha256(normalized.bytes),
       phash,
-      sourcePhash: await dHash(original),
+      sourcePhash: await dHash(source),
       width: normalized.width,
       height: normalized.height,
       description: tags.description,
@@ -194,7 +205,7 @@ async function ingestOne(
   }
 
   moveOriginal(name, PROCESSED_DIR);
-  return { file: name, status: "ingested", imageId: id, notes: [...normalized.notes, ...tags.notes] };
+  return { file: name, status: "ingested", imageId: id, notes: [...decodeNotes, ...normalized.notes, ...tags.notes] };
 }
 
 /**
@@ -210,6 +221,7 @@ export async function ingestLibrary(provider: AIProvider = getAIProvider()): Pro
 
   try {
     mkdirSync(INBOX_DIR, { recursive: true });
+    forgetDeletedPhotos();
     const page = loadInstagramPage();
     const backfilled = await backfillHashes();
     const outcomes: IngestOutcome[] = [];

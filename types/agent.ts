@@ -47,10 +47,15 @@ export interface Topic {
   moods: Mood[];
   hooks: string[];
   avoid: string[];
-  /** "file" for content/library/topics; "agent" for one the planner proposed. */
-  source?: "file" | "agent";
-  /** Agent topics only: draft (this plan), kept (every plan), or discarded. */
-  status?: "draft" | "kept" | "discarded";
+  /** "document" for one read from content/library/topics.md; "agent" for one the planner proposed. */
+  source?: "document" | "agent";
+  /**
+   * draft (an agent topic used only by its own plan), kept (offered to every plan), discarded,
+   * or removed (a document topic no longer in the file).
+   */
+  status?: "draft" | "kept" | "discarded" | "removed";
+  /** Concrete details from the photographer, such as "grows outside my house"; for captions. */
+  facts?: string[];
   /** Agent topics only: why the planner proposed it. */
   reason?: string;
 }

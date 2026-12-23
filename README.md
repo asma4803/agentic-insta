@@ -67,7 +67,7 @@ Open [http://localhost:3000](http://localhost:3000).
 
 ## Photo library
 
-1. Put photos in `content/inbox/` (JPEG, PNG, WebP, AVIF or TIFF; export HEIC and RAW as JPEG first).
+1. Put photos in `content/inbox/`: HEIC straight from the phone, or JPEG, PNG, WebP, AVIF or TIFF. Export camera RAW files as JPEG first.
 2. Click **Ingest new photos**. For each photo the app:
    - skips it if the same photo is already in the library, either an identical file or a resized or recompressed copy (perceptual hash);
    - applies the EXIF rotation, crops it to Instagram's 4:5 to 1.91:1 range (keeping the most interesting area), caps the width at 1440px, and saves it as a JPEG with metadata, including GPS, removed;
@@ -85,22 +85,21 @@ Library state is stored in `data/app.db` (SQLite, through Node's built-in `node:
 
 ## Caption topics
 
-Topics live in `content/library/topics/` as `.json` (the existing format) or as a markdown note:
+Write what you want to post about in one Markdown file, `content/library/topics.md`, however you like. Headings help but are not required. For example:
 
 ```markdown
----
-theme: city-walk
-moods: [reflective, casual]
-hooks:
-  - The street keeps a little of the rain.
-avoid: [naming a neighborhood]
----
-# City walk
+## Harsinghar
+The Harsinghar (night jasmine) grows right outside my house. It flowers from October to December,
+and by morning the white petals with orange stems are all over the steps.
+Don't make it sound like a product.
 
-A quiet stretch of street: wet pavement, dusk light, or a narrow lane with lamps.
+## Old city lanes
+Evening walks near the bazaar when the lamps come on. Never name the street or show faces clearly.
 ```
 
-`theme` should be one of the `themes` in `content/page/instagram.json`. Moods are inspirational, funny, reflective, motivational, or casual. The id defaults to the file name, and the title defaults to the `#` heading.
+You do not import anything. When you make a plan, the agent's first step is to check the file. If it changed since the last plan, one model call (with the planner's model) turns it into topics: a title, the idea, facts such as "grows outside my house", lines you wrote that could open a caption, things to avoid, and a page theme and moods where they fit. The planner and the caption writer both see the facts. An unchanged file costs no model call. Editing a topic updates it in place; a topic you delete from the file is no longer planned. If the file cannot be read, the plan uses the topics from the last good read and says so in its notes. The step appears in the plan's run history as "Read topics.md".
+
+**Your lines are the captions.** Lines you wrote under a topic are kept word for word (a line the model changed in any way is dropped). A caption for that topic opens with one of them exactly as written, in your words, spelling and language mix, and the model may add at most one short sentence after it. A line that already opens a caption on your Instagram, an approved or posted item, or another post in the same plan is not offered again. When a topic has no lines left, the model writes the caption itself. The file's own header can say which lines are already used: `topics.md` marks them `[v]`.
 
 The planner can also **propose a topic** when your note or the photos point to something your topics don't cover (for example "these are the Harsinghar flowers outside my house"). A proposed topic is used only in the plan that made it, and is shown above the plan with the planner's reason. **Keep** it to offer it to every later plan, or **Discard** it.
 

@@ -1,11 +1,12 @@
 import { AIProviderError, getAIProvider, type AIProvider } from "@/lib/ai/provider";
 import { getDb, transaction } from "@/lib/db";
-import { loadImages, loadInstagramPage } from "@/lib/library/content";
+import { forgetDeletedPhotos, loadImages, loadInstagramPage } from "@/lib/library/content";
 import { runPlanner, type PlannedItem } from "@/lib/planner/agent";
 import { emptyCopy, writeItemCopy } from "@/lib/planner/captions";
 import { buildPageProfile } from "@/lib/planner/pageProfile";
+import { syncTopicDocument } from "@/lib/planner/topicDocument";
 import { allTopicIds, loadPlanningTopics, saveProposedTopics } from "@/lib/planner/topics";
-import { voiceExamples } from "@/lib/planner/voice";
+import { usedCaptions, voiceExamples } from "@/lib/planner/voice";
 import { addDays, isValidDay, localDay } from "@/lib/planner/schedule";
 import {
   itemLockOwner,
@@ -76,7 +77,7 @@ function factualSummary(
     `${feed.length} feed post${feed.length === 1 ? "" : "s"} (${perWeek.map((n, week) => `week ${week + 1}: ${n}`).join(", ")})` +
       (items.length > feed.length ? ` and ${items.length - feed.length} stor${items.length - feed.length === 1 ? "y" : "ies"}` : "") +
       ".",
-    `Formats: ${tally(items.map((item) => item.format))}. Themes: ${tally(items.map((item) => item.topic.theme))}.`,
+    `Formats: ${tally(items.map((item) => item.format))}. Themes: ${tally(items.map((item) => item.topic.theme || "no theme"))}.`,
     `Uses ${used} of ${availablePhotos} available photo${availablePhotos === 1 ? "" : "s"}.`,
   ].join(" ");
 }
@@ -99,7 +100,14 @@ function replaceableOwners(): Set<string> {
 export async function writeCopyForItems(
   provider: AIProvider,
   planned: PlannedItem[],
-  context: { page: InstagramPage; settings: PlanSettings; photosById: Map<string, ImageRecord>; voiceExamples?: string[] },
+  context: {
+    page: InstagramPage;
+    settings: PlanSettings;
+    photosById: Map<string, ImageRecord>;
+    voiceExamples?: string[];
+    /** Captions of approved and posted items, so the photographer's lines are not used twice. */
+    usedCaptions?: string[];
+  },
   emit: (event: CallEvent) => void,
 ): Promise<NewPlanItem[]> {
   const { page, settings, photosById } = context;
@@ -119,6 +127,7 @@ export async function writeCopyForItems(
           photos,
           note: settings.note,
           otherCaptions: items.map((done) => done.copy.caption).filter(Boolean),
+          usedCaptions: context.usedCaptions,
           voiceExamples: context.voiceExamples,
         },
         emit,
@@ -152,7 +161,8 @@ export async function createPlan(
 ): Promise<Plan> {
   const page = loadInstagramPage();
   const settings = validatePlanSettings(rawSettings, page.timezone);
-  const topics = loadPlanningTopics();
+  // A photo deleted from content/library/images/files is never planned.
+  forgetDeletedPhotos();
   const replaceable = replaceableOwners();
   const photos = loadImages().filter(
     (image) =>
@@ -171,7 +181,11 @@ export async function createPlan(
   );
   const emit = run.emit(forward);
   try {
+    // The agent's first step: bring the topics from content/library/topics.md up to date.
+    const topicDocument = await syncTopicDocument(provider, page, emit);
+    const topics = loadPlanningTopics();
     const profile = buildPageProfile(page, topics);
+    if (topicDocument.note) profile.dataNotes.push(topicDocument.note);
     const result = await runPlanner(
       { page, profile, settings, topics, photos, approved: listApprovedItems(), takenTopicIds: allTopicIds() },
       provider,
@@ -181,7 +195,7 @@ export async function createPlan(
     const items = await writeCopyForItems(
       provider,
       result.items,
-      { page, settings, photosById: new Map(photos.map((photo) => [photo.id, photo])), voiceExamples: voiceExamples() },
+      { page, settings, photosById: new Map(photos.map((photo) => [photo.id, photo])), voiceExamples: voiceExamples(), usedCaptions: usedCaptions() },
       emit,
     );
 

@@ -19,7 +19,7 @@ export const page: InstagramPage = {
 };
 
 export const topics: Topic[] = [
-  { id: "morning", theme: "quiet-morning", title: "Quiet morning", idea: "Soft light.", moods: ["reflective"], hooks: ["Light comes first."], avoid: [] },
+  { id: "morning", theme: "quiet-morning", title: "Quiet morning", idea: "Soft light.", moods: ["reflective"], hooks: [], avoid: [] },
   { id: "walk", theme: "city-walk", title: "City walk", idea: "Wet pavement.", moods: ["casual"], hooks: [], avoid: [] },
 ];
 

@@ -49,6 +49,8 @@ export interface CaptionRequest {
   note?: string;
   /** Captions of other posts in the same plan: the new one must not repeat them. */
   otherCaptions?: string[];
+  /** Captions of approved and posted items: a line of the photographer's that opens one is used up. */
+  usedCaptions?: string[];
   /** Captions the photographer wrote that did well, to match the page's voice. */
   voiceExamples?: string[];
 }
@@ -107,8 +109,31 @@ function wordCount(text: string): number {
   return text.trim().split(/\s+/).filter(Boolean).length;
 }
 
+/** Most words the model may add after the photographer's own line. */
+const MAX_ADDED_WORDS = 25;
+
+const squash = (text: string) => text.replace(/\s+/g, " ").trim();
+
+/**
+ * The photographer's own lines (topic hooks) still free for this caption: not already opening a
+ * caption in this plan, nor an approved or posted one. Stories have no caption, so no lines.
+ */
+export function availableLines(request: CaptionRequest): string[] {
+  if (request.format === "story") return [];
+  const taken = [...(request.otherCaptions ?? []), ...(request.usedCaptions ?? [])].map(squash);
+  return request.topic.hooks.filter((line) => !taken.some((caption) => caption.startsWith(squash(line))));
+}
+
+/** The line the caption opens with, exactly as written (whitespace aside), or null. */
+export function openingLine(caption: string, lines: string[]): string | null {
+  const text = squash(caption);
+  const matches = lines.filter((line) => squash(line) && text.startsWith(squash(line)));
+  return matches.sort((a, b) => b.length - a.length)[0] ?? null;
+}
+
 function buildPrompt(request: CaptionRequest, previousIssues: string[], imageCount = 0): string {
   const { page, topic } = request;
+  const lines = availableLines(request);
   const shape = {
     caption: request.format === "story" ? "" : "string",
     hashtags: ["#tag"],
@@ -118,11 +143,14 @@ function buildPrompt(request: CaptionRequest, previousIssues: string[], imageCou
   return [
     `Write Instagram copy for @${page.handle}. Niche: ${page.niche}. Audience: ${page.audience}.`,
     `Voice: ${page.voice}. Language: ${page.language}. Caption length: ${page.captionLength}.`,
+    lines.length
+      ? `The caption is the photographer's own line. Open it with the one line below that fits these photos best, copied exactly as written: the same words, spelling, Roman Urdu, punctuation and emojis. Do not translate, correct, shorten or rephrase it. After it you may add one short sentence of your own (at most ${MAX_ADDED_WORDS} words) or nothing. The style below applies only to what you add.\nThe photographer's lines:\n${lines.map((line) => `- ${line}`).join("\n")}`
+      : "",
     STYLE_GUIDE[request.style],
     `Mood: ${request.mood}.`,
     `Topic: ${topic.title}. ${topic.idea}`,
-    topic.hooks.length
-      ? `Lines from the photographer for this topic, for inspiration. Do not copy them word for word: ${topic.hooks.join(" | ")}`
+    topic.facts?.length
+      ? `Facts from the photographer about this subject. Use them where they fit the photo; they are true, so you may state them: ${topic.facts.join(" | ")}`
       : "",
     `Never: ${[...page.avoid, ...topic.avoid].join("; ")}.`,
     FORMAT_GUIDE[request.format],
@@ -200,27 +228,34 @@ function openingOf(text: string): string {
 
 export function checkCopy(copy: ItemCopy, request: CaptionRequest): string[] {
   const issues: string[] = [];
+  // When the topic has the photographer's own lines, the caption opens with one of them, exactly.
+  // The checks below then judge only what the model added after it.
+  const lines = availableLines(request);
+  const line = lines.length ? openingLine(copy.caption, lines) : null;
+  const own = line ? squash(copy.caption).slice(squash(line).length).trim() : copy.caption;
+  if (lines.length && !line) {
+    issues.push("Open the caption with one of the photographer's lines, copied exactly as written.");
+  }
   const opening = openingOf(copy.caption);
-  if (opening && request.otherCaptions?.some((other) => openingOf(other) === opening)) {
+  if (!lines.length && opening && request.otherCaptions?.some((other) => openingOf(other) === opening)) {
     issues.push("The caption opens the same way as another post in this plan.");
   }
-  const hooks = request.topic.hooks.map((hook) => openingOf(hook));
-  if (opening && hooks.includes(opening)) {
-    issues.push("The caption copies a topic line word for word; make it this photo's own.");
+  if (line) {
+    if (wordCount(own) > MAX_ADDED_WORDS) issues.push(`Add at most ${MAX_ADDED_WORDS} words after the photographer's line.`);
+  } else {
+    const limit = request.style === "Minimal" ? 25 : request.page.captionLength === "short" ? 70 : 120;
+    if (request.format !== "story" && wordCount(copy.caption) > limit) {
+      issues.push(`The caption is over ${limit} words.`);
+    }
   }
-  const limit =
-    request.style === "Minimal" ? 25 : request.page.captionLength === "short" ? 70 : 120;
-  if (request.format !== "story" && wordCount(copy.caption) > limit) {
-    issues.push(`The caption is over ${limit} words.`);
-  }
-  const texts = [copy.caption, copy.hook ?? "", ...copy.slides.map((slide) => slide.text)];
+  const texts = [own, copy.hook ?? "", ...copy.slides.map((slide) => slide.text)];
   if (texts.some((text) => /(?:^|\s)#[\p{L}\p{N}_]+/u.test(text))) {
     issues.push("Hashtags belong in the hashtag list, not in the text.");
   }
   if (texts.some((text) => BANNED_PHRASES.some((phrase) => text.toLowerCase().includes(phrase)))) {
     issues.push("The copy uses a cliché or a hard sell.");
   }
-  if ((copy.caption.match(/\p{Extended_Pictographic}/gu) ?? []).length > 3) {
+  if ((own.match(/\p{Extended_Pictographic}/gu) ?? []).length > (line ? 2 : 3)) {
     issues.push("Too many emojis in the caption.");
   }
   if (request.format !== "story" && (copy.hashtags.length < 3 || copy.hashtags.length > 6)) {

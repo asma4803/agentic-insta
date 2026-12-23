@@ -2,7 +2,7 @@ import { getAIProvider, type AIProvider } from "@/lib/ai/provider";
 import { findImage } from "@/lib/library/images";
 import { loadInstagramPage } from "@/lib/library/content";
 import { findTopic } from "@/lib/planner/topics";
-import { voiceExamples } from "@/lib/planner/voice";
+import { usedCaptions, voiceExamples } from "@/lib/planner/voice";
 import { normalizeHashtags } from "@/lib/posts/edits";
 import { checkCopy, writeItemCopy, type CaptionRequest } from "@/lib/planner/captions";
 import { isValidDay, isValidLocalTime, localToUtc } from "@/lib/planner/schedule";
@@ -38,6 +38,7 @@ function captionRequest(item: PlanItem, note?: string): CaptionRequest {
     photos,
     note,
     otherCaptions,
+    usedCaptions: usedCaptions().filter((caption) => caption !== item.copy.caption),
     voiceExamples: voiceExamples(),
   };
 }

@@ -1,28 +1,18 @@
-import { existsSync, readFileSync, readdirSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import path from "path";
 
-import { parseFrontmatter, type FrontmatterValue } from "@/lib/library/frontmatter";
-import { findImage, listImages } from "@/lib/library/images";
+import { findImage, forgetPhotosWithoutFiles, listImages } from "@/lib/library/images";
 import {
   DEFAULT_POSTING_WINDOWS,
   isValidLocalTime,
   isValidTimeZone,
 } from "@/lib/planner/schedule";
-import {
-  AgentError,
-  MOODS,
-  type ImageRecord,
-  type InstagramPage,
-  type Mood,
-  type PageSummary,
-  type Topic,
-} from "@/types/agent";
-
-const MOOD_VALUES: readonly Mood[] = MOODS;
+import { AgentError, type ImageRecord, type InstagramPage, type PageSummary } from "@/types/agent";
 
 const CONTENT_ROOT = path.join(process.cwd(), "content");
 const PAGE_PATH = path.join(CONTENT_ROOT, "page", "instagram.json");
-const TOPICS_DIR = path.join(CONTENT_ROOT, "library", "topics");
+/** The photographer's own notes on what to post; the agent reads it before each plan. */
+export const TOPICS_FILE = path.join(CONTENT_ROOT, "library", "topics.md");
 const IMAGES_DIR = path.join(CONTENT_ROOT, "library", "images");
 export const FILES_DIR = path.join(IMAGES_DIR, "files");
 export const INBOX_DIR = path.join(CONTENT_ROOT, "inbox");
@@ -56,23 +46,6 @@ function requireStringList(raw: Record<string, unknown>, field: string, file: st
     throw new AgentError(`${file} is missing a list of ${field}.`, 500);
   }
   return value.map((item) => item.trim());
-}
-
-function optionalStringList(
-  raw: Record<string, unknown>,
-  field: string,
-  file: string,
-): string[] {
-  return raw[field] === undefined ? [] : requireStringList(raw, field, file);
-}
-
-function requireMoods(raw: Record<string, unknown>, file: string): Mood[] {
-  const moods = requireStringList(raw, "moods", file);
-  const allowed = new Set<string>(MOOD_VALUES);
-  if (moods.some((mood) => !allowed.has(mood))) {
-    throw new AgentError(`${file} has a mood that this app does not use.`, 500);
-  }
-  return moods as Mood[];
 }
 
 export function loadInstagramPage(): InstagramPage {
@@ -145,87 +118,18 @@ function readPostingWindows(raw: Record<string, unknown>): InstagramPage["postin
   return { weekday: read("weekday"), weekend: read("weekend") };
 }
 
-function topicFromJson(name: string): Topic {
-  const raw = readJson(path.join(TOPICS_DIR, name));
-  if (!isRecord(raw)) {
-    throw new AgentError(`${name} must be a JSON object.`, 500);
-  }
-  const label = `content/library/topics/${name}`;
-  return {
-    id: requireString(raw, "id", label),
-    theme: requireString(raw, "theme", label),
-    title: requireString(raw, "title", label),
-    idea: requireString(raw, "idea", label),
-    moods: requireMoods(raw, label),
-    hooks: optionalStringList(raw, "hooks", label),
-    avoid: optionalStringList(raw, "avoid", label),
-  };
-}
-
-function frontmatterList(value: FrontmatterValue | undefined): string[] {
-  if (value === undefined) return [];
-  return (Array.isArray(value) ? value : value.split(","))
-    .map((item) => item.trim())
-    .filter(Boolean);
-}
-
 /**
- * A topic written as a note: frontmatter for theme and moods, the body is the idea.
- * A leading "# Heading" becomes the title.
+ * The library lives in the database, so a photo deleted from the folder would otherwise stay
+ * plannable. Remove unused or merely proposed photos whose file is gone; returns their ids.
  */
-function topicFromMarkdown(name: string): Topic {
-  const label = `content/library/topics/${name}`;
-  let text: string;
-  try {
-    text = readFileSync(path.join(TOPICS_DIR, name), "utf8");
-  } catch {
-    throw new AgentError(`The library file ${label} could not be read.`, 500);
-  }
-
-  const { data, body } = parseFrontmatter(text);
-  const heading = body.match(/^#\s+(.+)$/m);
-  const idea = (heading ? body.replace(heading[0], "") : body).trim();
-  const id = typeof data.id === "string" && data.id ? data.id : name.replace(/\.md$/i, "");
-  const title =
-    typeof data.title === "string" && data.title ? data.title : heading?.[1]?.trim() || id;
-
-  return {
-    id,
-    theme: requireString(data, "theme", label),
-    title,
-    idea: requireString({ idea }, "idea", `${label} body`),
-    moods: requireMoods({ moods: frontmatterList(data.moods) }, label),
-    hooks: frontmatterList(data.hooks),
-    avoid: frontmatterList(data.avoid),
-  };
-}
-
-export function loadTopics(): Topic[] {
-  if (!existsSync(TOPICS_DIR)) {
-    throw new AgentError("The caption topic library is missing.", 500);
-  }
-
-  const files = readdirSync(TOPICS_DIR)
-    .filter((name) => /\.(json|md)$/i.test(name))
-    .sort();
-  if (files.length === 0) {
-    throw new AgentError(
-      "Add topic files (.md or .json) under content/library/topics.",
-      500,
-    );
-  }
-
-  const topics = files.map((name) =>
-    name.toLowerCase().endsWith(".md") ? topicFromMarkdown(name) : topicFromJson(name),
-  );
-  const seen = new Set<string>();
-  for (const topic of topics) {
-    if (seen.has(topic.id)) {
-      throw new AgentError(`Two topic files use the id ${topic.id}. Give each a unique id.`, 500);
+export function forgetDeletedPhotos(): string[] {
+  return forgetPhotosWithoutFiles((image) => {
+    try {
+      return existsSync(resolveImageFile(image));
+    } catch {
+      return true; // A path outside the folder is an error elsewhere, not a deletion.
     }
-    seen.add(topic.id);
-  }
-  return topics;
+  });
 }
 
 /** Every image in the library, whatever its status. Selection filters by status. */
@@ -242,11 +146,7 @@ export function resolveImageFile(record: Pick<ImageRecord, "id" | "file">): stri
   return absolute;
 }
 
-export function assertLibraryReady(
-  page: InstagramPage,
-  topics: Topic[],
-  images: ImageRecord[],
-): void {
+export function assertLibraryReady(images: ImageRecord[]): void {
   const available = images.filter((image) => image.status === "available");
   if (available.length === 0) {
     throw new AgentError(
@@ -256,10 +156,7 @@ export function assertLibraryReady(
       409,
     );
   }
-  // Themes are soft labels now: the planner matches photos to topics by what they show, and can
-  // propose a topic for photos no topic covers. Unused photos and one topic file are enough.
-  void page;
-  void topics;
+  // Topics are optional: they come from topics.md, and the planner can propose its own.
 }
 
 /**
@@ -274,7 +171,7 @@ export function loadPageSummary(): { page: PageSummary; libraryProblem: string |
     niche: page.niche,
   };
   try {
-    assertLibraryReady(page, loadTopics(), loadImages());
+    assertLibraryReady(loadImages());
     return { page: summary, libraryProblem: null };
   } catch (error) {
     if (error instanceof AgentError) return { page: summary, libraryProblem: error.message };

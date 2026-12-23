@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import { AIProviderError } from "@/lib/ai/provider";
-import { applyHashtagPolicy, checkCopy, writeItemCopy, type CaptionRequest } from "@/lib/planner/captions";
+import { applyHashtagPolicy, availableLines, checkCopy, openingLine, writeItemCopy, type CaptionRequest } from "@/lib/planner/captions";
 import type { ItemCopy } from "@/types/plan";
 
 import { page, photo, scriptedProvider, topics } from "./fixtures";
@@ -39,9 +39,8 @@ describe("checkCopy", () => {
     expect(checkCopy(copy(), request)).toEqual([]);
   });
 
-  it("flags repeated openings, copied hooks, length, hashtags in text, clichés, and missing alt text", () => {
+  it("flags repeated openings, length, hashtags in text, clichés, and missing alt text", () => {
     expect(checkCopy(copy({ caption: "Morning holds no demands. Again." }), request)[0]).toContain("opens the same way");
-    expect(checkCopy(copy({ caption: "Light comes first." }), request)[0]).toContain("copies a topic line");
     expect(checkCopy(copy({ caption: "word ".repeat(30) }), request)[0]).toContain("over 25 words");
     expect(checkCopy(copy({ caption: "Quiet #morning" }), request)[0]).toContain("Hashtags belong");
     expect(checkCopy(copy({ caption: "We capture the essence." }), request)[0]).toContain("cliché");
@@ -52,6 +51,39 @@ describe("checkCopy", () => {
     const reel = { ...request, format: "reel" as const };
     const issues = checkCopy(copy({ hook: "Quiet light first", reelNotes: "Slow fades.", slides: [{ imageId: "p1", text: "" }] }), reel);
     expect(issues).toEqual([]);
+  });
+});
+
+describe("the photographer's own lines", () => {
+  const line = "Taluq aur wasta - farak.. taluq to khatam nahi hotay.. wasta nahi rehta bs kisi se";
+  const second = "Vibe, feel, like, piyar, muhabbat, ishq";
+  const withLines: CaptionRequest = { ...request, style: "Minimal", otherCaptions: [], topic: { ...request.topic, hooks: [line, second] } };
+
+  it("accepts a caption that opens with a line exactly, even past the usual word limit", () => {
+    expect(checkCopy(copy({ caption: line }), withLines)).toEqual([]);
+    expect(checkCopy(copy({ caption: `${line}  Window light, again.` }), withLines)).toEqual([]);
+  });
+
+  it("refuses a line that was reworded, translated, or used already", () => {
+    expect(checkCopy(copy({ caption: "Taluq aur wasta: taluq khatam nahi hotay." }), withLines)[0]).toContain("photographer's lines");
+    const used = { ...withLines, otherCaptions: [`${line} 🤍`] };
+    expect(availableLines(used)).toEqual([second]);
+    expect(checkCopy(copy({ caption: line }), used)[0]).toContain("photographer's lines");
+    expect(availableLines({ ...withLines, usedCaptions: [line, second] })).toEqual([]);
+  });
+
+  it("limits only the words added after the line", () => {
+    const long = `${line} ${"word ".repeat(30)}`;
+    expect(checkCopy(copy({ caption: long }), withLines)[0]).toContain("at most 25 words after");
+    expect(openingLine(long, [second, line])).toBe(line);
+  });
+
+  it("asks the model to copy one line exactly", async () => {
+    const { provider, textInputs } = scriptedProvider({ texts: [JSON.stringify({ caption: line, hashtags: ["#a", "#b", "#c"], slides: [{ imageId: "p1", text: "A window." }] })] });
+    const result = await writeItemCopy(provider, withLines, () => {});
+    expect(result.issues).toEqual([]);
+    expect(textInputs[0]!.prompt).toContain("copied exactly as written");
+    expect(textInputs[0]!.prompt).toContain(`- ${line}`);
   });
 });
 

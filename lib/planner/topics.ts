@@ -1,22 +1,24 @@
 import { getDb } from "@/lib/db";
-import { loadTopics } from "@/lib/library/content";
 import { AgentError, MOODS, type Mood, type Topic } from "@/types/agent";
 
 /**
- * Topics come from two places: hand-written files in content/library/topics, and topics the
- * planner proposes (usually from the photographer's note). A proposed topic starts as a draft
- * that only its own plan uses; once kept, every later plan can use it.
+ * Topics come from two places: the photographer's own content/library/topics.md, which the agent
+ * reads by itself (lib/planner/topicDocument.ts), and topics the planner proposes (usually from
+ * the photographer's note). A proposed topic starts as a draft that only its own plan uses; once
+ * kept, every later plan can use it. Document topics need no review: the photographer wrote them.
  */
 
 interface TopicRow {
   id: string;
+  source: "agent" | "document";
   title: string;
   theme: string;
   idea: string;
   moods: string;
   hooks: string;
   avoid: string;
-  status: "draft" | "kept" | "discarded";
+  facts: string;
+  status: "draft" | "kept" | "discarded" | "removed";
   plan_id: string | null;
   reason: string | null;
 }
@@ -40,26 +42,23 @@ function toTopic(row: TopicRow): Topic {
     moods: list(row.moods).filter((mood): mood is Mood => moods.has(mood)),
     hooks: list(row.hooks),
     avoid: list(row.avoid),
-    source: "agent",
+    facts: list(row.facts),
+    source: row.source,
     status: row.status,
     ...(row.reason ? { reason: row.reason } : {}),
   };
 }
 
-function fileTopics(): Topic[] {
-  return loadTopics().map((topic) => ({ ...topic, source: "file" as const }));
-}
-
-/** What a new plan may use: every topic file, plus proposed topics the photographer kept. */
+/** What a new plan may use: the topics in topics.md, then proposed topics the photographer kept. */
 export function loadPlanningTopics(): Topic[] {
-  const kept = getDb().prepare("SELECT * FROM topics WHERE status = 'kept' ORDER BY created_at").all() as unknown as TopicRow[];
-  return [...fileTopics(), ...kept.map(toTopic)];
+  const kept = getDb()
+    .prepare("SELECT * FROM topics WHERE status = 'kept' ORDER BY source = 'agent', created_at")
+    .all() as unknown as TopicRow[];
+  return kept.map(toTopic);
 }
 
-/** Any topic by id, including drafts and discarded ones that plan items still refer to. */
+/** Any topic by id, including drafts and discarded or removed ones that plan items still refer to. */
 export function findTopic(id: string): Topic | null {
-  const fromFile = fileTopics().find((topic) => topic.id === id);
-  if (fromFile) return fromFile;
   const row = getDb().prepare("SELECT * FROM topics WHERE id = ?").get(id) as unknown as TopicRow | undefined;
   return row ? toTopic(row) : null;
 }
@@ -67,14 +66,14 @@ export function findTopic(id: string): Topic | null {
 /** Topics the planner proposed while building this plan. */
 export function listPlanTopics(planId: string): Topic[] {
   const rows = getDb()
-    .prepare("SELECT * FROM topics WHERE plan_id = ? AND status != 'discarded' ORDER BY created_at")
+    .prepare("SELECT * FROM topics WHERE plan_id = ? AND source = 'agent' AND status != 'discarded' ORDER BY created_at")
     .all(planId) as unknown as TopicRow[];
   return rows.map(toTopic);
 }
 
 export function allTopicIds(): Set<string> {
   const rows = getDb().prepare("SELECT id FROM topics").all() as Array<{ id: string }>;
-  return new Set([...fileTopics().map((topic) => topic.id), ...rows.map((row) => row.id)]);
+  return new Set(rows.map((row) => row.id));
 }
 
 export function saveProposedTopics(planId: string, topics: Topic[]) {
@@ -102,13 +101,13 @@ export function saveProposedTopics(planId: string, topics: Topic[]) {
 
 export function setTopicStatus(id: string, status: "kept" | "discarded"): Topic {
   const result = getDb()
-    .prepare("UPDATE topics SET status = ?, updated_at = ? WHERE id = ?")
+    .prepare("UPDATE topics SET status = ?, updated_at = ? WHERE id = ? AND source = 'agent'")
     .run(status, new Date().toISOString(), id);
   if (result.changes === 0) throw new AgentError("That topic was not proposed by the planner.", 404);
   return findTopic(id)!;
 }
 
-/** A readable id for a proposed topic that no file or earlier topic uses. */
+/** A readable id for a proposed topic that no earlier topic uses. */
 export function newTopicId(title: string, taken: Set<string>): string {
   const base = `note-${title.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "topic"}`;
   let id = base;

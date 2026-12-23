@@ -53,7 +53,16 @@ export interface AIProvider {
     jsonSchemaHint?: string;
   }): Promise<ModelCompletion>;
   /** A text answer. With images (data URLs) the model sees them too, so the job's model must accept images. */
-  generateText(input: { prompt: string; json?: boolean; images?: string[]; job?: "text" | "caption" }): Promise<ModelCompletion>;
+  generateText(input: {
+    prompt: string;
+    json?: boolean;
+    images?: string[];
+    job?: "text" | "caption" | "planner";
+    /** Longest reply allowed; default 2048 tokens. */
+    maxTokens?: number;
+    /** Wait at least this long for the reply, when it is longer than usual. */
+    timeoutMs?: number;
+  }): Promise<ModelCompletion>;
   /** One turn of a tool-using conversation. The caller runs the tools and loops. */
   chatWithTools(input: {
     messages: ChatMessage[];
@@ -334,7 +343,7 @@ function emitCall(event: Omit<CallEvent, "type" | "purpose" | "inputSummary"> & 
  */
 async function chatCompletion(
   body: Record<string, unknown>,
-  options: { allowToolCalls?: boolean; job?: ModelJob } = {},
+  options: { allowToolCalls?: boolean; job?: ModelJob; timeoutMs?: number } = {},
 ): Promise<ModelCompletion> {
   const config = getConfig(options.job);
   // An explicit model in the body wins over the job's configured model.
@@ -361,7 +370,8 @@ async function chatCompletion(
 
   for (let attempt = 1; ; attempt += 1) {
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), config.timeoutMs);
+    // A long reply may need longer than the job's usual limit, but never less.
+    const timeout = setTimeout(() => controller.abort(), Math.max(config.timeoutMs, options.timeoutMs ?? 0));
     let retryable: AIProviderError;
     let retryAfter: string | null = null;
 
@@ -572,7 +582,9 @@ export class OpenAIProvider implements AIProvider {
     prompt: string;
     json?: boolean;
     images?: string[];
-    job?: "text" | "caption";
+    job?: "text" | "caption" | "planner";
+    maxTokens?: number;
+    timeoutMs?: number;
   }): Promise<ModelCompletion> {
     const job = input.job ?? "text";
     const { supportsJsonResponseFormat, maxTokensField } = getConfig(job);
@@ -588,7 +600,7 @@ export class OpenAIProvider implements AIProvider {
       ...(wantJson && supportsJsonResponseFormat
         ? { response_format: { type: "json_object" } }
         : {}),
-      [maxTokensField]: 2048,
+      [maxTokensField]: input.maxTokens ?? 2048,
       messages: [
         {
           role: "system",
@@ -598,7 +610,7 @@ export class OpenAIProvider implements AIProvider {
         },
         { role: "user", content: userContent },
       ],
-    }, { job });
+    }, { job, timeoutMs: input.timeoutMs });
 
     if (!wantJson) return raw;
     if (extractJsonObjectText(raw.content)) {

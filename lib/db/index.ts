@@ -176,6 +176,33 @@ const MIGRATIONS: string[] = [
     updated_at  TEXT NOT NULL
   );
   `,
+  `
+  -- Topics also come from the photographer's own content/library/topics.md, read by the agent.
+  -- source says who wrote a topic; facts are concrete details for captions; excerpt is the
+  -- passage of the document a topic came from. A document topic dropped from the file is
+  -- 'removed': plans stop using it, but items that already did can still look it up.
+  CREATE TABLE topics_v2 (
+    id          TEXT PRIMARY KEY,
+    source      TEXT NOT NULL DEFAULT 'agent' CHECK (source IN ('agent', 'document')),
+    title       TEXT NOT NULL,
+    theme       TEXT NOT NULL,
+    idea        TEXT NOT NULL,
+    moods       TEXT NOT NULL DEFAULT '[]',
+    hooks       TEXT NOT NULL DEFAULT '[]',
+    avoid       TEXT NOT NULL DEFAULT '[]',
+    facts       TEXT NOT NULL DEFAULT '[]',
+    excerpt     TEXT,
+    status      TEXT NOT NULL CHECK (status IN ('draft', 'kept', 'discarded', 'removed')),
+    plan_id     TEXT,
+    reason      TEXT,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+  );
+  INSERT INTO topics_v2 (id, title, theme, idea, moods, hooks, avoid, status, plan_id, reason, created_at, updated_at)
+    SELECT id, title, theme, idea, moods, hooks, avoid, status, plan_id, reason, created_at, updated_at FROM topics;
+  DROP TABLE topics;
+  ALTER TABLE topics_v2 RENAME TO topics;
+  `,
 ];
 
 const globalForDb = globalThis as typeof globalThis & { __appDb?: DatabaseSync };

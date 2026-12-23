@@ -107,7 +107,7 @@ const TOOLS: ToolSpec[] = [
   },
   {
     name: "list_topics",
-    description: "The photographer's caption topics (and any you proposed): id, title, theme, idea, and the moods each suits.",
+    description: "The photographer's caption topics (and any you proposed): id, title, theme, idea, the moods each suits, and facts about the subject.",
     parameters: { type: "object", properties: {}, required: [] },
   },
   {
@@ -331,7 +331,8 @@ function briefing(session: Session): string {
   );
 
   const topicLines = session.topics.map(
-    (topic) => `  ${topic.id} (theme ${topic.theme}; moods ${topic.moods.join(", ")}): ${topic.title}. ${topic.idea}`,
+    (topic) =>
+      `  ${topic.id} (${[topic.theme ? `theme ${topic.theme}` : "", topic.moods.length ? `moods ${topic.moods.join(", ")}` : "", topic.source === "document" ? "from topics.md" : ""].filter(Boolean).join("; ") || "no theme"}): ${topic.title}. ${topic.idea}${topic.facts?.length ? ` Facts: ${topic.facts.join("; ")}.` : ""}`,
   );
 
   const series = new Map<string, ImageRecord[]>();
@@ -477,7 +478,7 @@ function addItem(session: Session, args: Record<string, unknown>): string {
   if (!topic) problems.push("topicId must be an id from the topic list (or one you created with propose_topic).");
   // Themes come from automatic tagging and can be wrong, so a mismatch is a note, not a refusal.
   const offTheme =
-    topic && topic.source !== "agent"
+    topic && topic.source !== "agent" && topic.theme
       ? photos.filter((photo) => !photo.themes.includes(topic.theme)).map((photo) => photo.id)
       : [];
 
@@ -596,8 +597,10 @@ function finish(session: Session, args: Record<string, unknown>): string {
     .filter((item) => FEED_FORMATS.includes(item.format))
     .sort((a, b) => a.slot.at.localeCompare(b.slot.at));
   for (let i = 1; i < feedItems.length; i += 1) {
-    if (feedItems[i]!.topic.theme === feedItems[i - 1]!.topic.theme) {
-      soft.push(`${feedItems[i - 1]!.ref} and ${feedItems[i]!.ref} are back to back with the same theme "${feedItems[i]!.topic.theme}". Vary them if the photos allow.`);
+    // A topic without a theme counts as its own theme.
+    const [before, after] = [feedItems[i - 1]!.topic, feedItems[i]!.topic];
+    if ((before.theme || before.id) === (after.theme || after.id)) {
+      soft.push(`${feedItems[i - 1]!.ref} and ${feedItems[i]!.ref} are back to back with the same ${after.theme ? `theme "${after.theme}"` : `topic "${after.title}"`}. Vary them if the photos allow.`);
       break;
     }
   }
@@ -655,7 +658,7 @@ function runTool(session: Session, call: ToolCall, profile: PageProfile, emit: E
       break;
     case "list_topics":
       result = JSON.stringify(
-        session.topics.map((topic) => ({ id: topic.id, title: topic.title, theme: topic.theme, idea: topic.idea, moods: topic.moods })),
+        session.topics.map((topic) => ({ id: topic.id, title: topic.title, theme: topic.theme, idea: topic.idea, moods: topic.moods, facts: topic.facts ?? [] })),
       );
       break;
     case "propose_topic":
